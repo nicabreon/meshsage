@@ -1,99 +1,210 @@
-# Meshsage Core Protocol Specification
+# Meshsage Go protocol reference
 
-This document details the wire format, encryption layers, and state machines of the Meshsage distributed messaging protocol.
+This reference describes the implemented Go runtime and FFI wire behavior. It is
+an implementation guide, not a formal cryptographic audit. For upgrade and
+migration requirements, read [security-upgrade.md](security-upgrade.md); for
+commands and environment configuration, read [runtime-operations.md](runtime-operations.md).
 
----
+## Transport and protocol IDs
 
-## 1. Cryptographic Handshake (X3DH)
+Application streams use authenticated libp2p peer identities. The application
+explicitly permits established circuit-v2 limited connections for its streams;
+connection gating, resource limits and deadlines still apply.
 
-Meshsage uses an adaptation of the Extended Triple Diffie-Hellman (X3DH) protocol to establish a shared secret key between two nodes asynchronously, even when one node is offline.
+| Service | Protocol ID | Implementation |
+| --- | --- | --- |
+| Direct messages | `/p2p-core/msg/1.0.0` | `pkg/protocol/messaging_*.go` |
+| Prekeys | `/p2p-core/prekey/1.0.0` | `pkg/protocol/prekey.go` |
+| Mailbox | `/p2p-core/mailbox/1.0.0` | `pkg/protocol/mailbox_*.go` |
+| Mailbox notifications | `/p2p-core/notify/1.0.0` | `pkg/protocol/mailbox_init.go` |
+| Public profiles | `/p2p-core/profile/1.0.0` | `pkg/protocol/profile.go` |
+| Temporary TURN credentials | `/meshsage/turn/1.0.0` | `pkg/turn/turn.go` |
 
-### 1.1 Pre-key Registration & Upload
-Nodes register pre-keys on a cluster relay. A pre-key bundle upload is encoded as a JSON payload:
+Direct-message streams carry a four-byte **little-endian** unsigned payload
+length followed by that many envelope bytes. Zero-length or over-1-MiB envelopes
+are rejected. The receiver replies with `OK` only after secure-envelope
+processing succeeds, otherwise an error response. A relay accepting mailbox
+storage is a different event from recipient delivery or read acknowledgement.
 
-```json
-{
-  "owner_id": "<peer_id_string>",
-  "signature": "<signature_b64>",
-  "keys": [
-    {
-      "key_id": "<key_id_string>",
-      "public_key": "<public_key_b64>",
-      "signature": "<signature_b64>"
-    }
-  ]
-}
+## Prekeys and initial session establishment
+
+The asynchronous prekey exchange is named X3DH in the code. Prekey owners upload
+JSON `PreKeyBatch` records containing `owner_id`, `keys` and `signature`; each key
+contains `key_id`, `public_key` and `signature`. The upload owner must match the
+authenticated stream peer, and signatures are verified against that identity.
+Compressed uploads have separate compressed and decompressed size limits.
+
+A prekey `FETCH` response includes the selected public key, key ID, signature and
+`owner_public_key`. Clients check the owner key against the requested peer ID
+before trusting its signature. The latter field supports peer IDs whose public
+key cannot be extracted directly from the ID. A non-relay serves only its own
+prekeys. One-time prekey consumption is persisted; relays synchronize consumed
+key deletion with their cluster.
+
+The initial encrypted envelope is:
+
+```text
+X3DH:<prekey_id>:<ephemeral_public_key_b64>:<sender_ratchet_public_key_b64>:<encrypted_payload_b64>
 ```
 
-- **Keys**: 10 ephemeral public keys.
-- **Signature**: Digital signature of the owner's identity private key over the concatenated key IDs and public keys, proving ownership.
+The implementation derives keys using X25519 and HKDF and authenticates ciphertext
+with AES-GCM. See `pkg/crypto/e2ee.go`, `pkg/protocol/messaging_transmit.go` and
+`pkg/protocol/messaging_receive.go` for the exact derivation and receive checks.
 
-### 1.2 Handshake Message Envelope
-When Alice initiates a session with Bob, she fetches one of Bob's pre-keys from a relay. She derives the initial shared secret using X25519 DH. The handshake payload is sent to Bob's mailbox or directly as:
+If both peers initiate concurrently, both authenticated handshake epochs can be
+retained. A deterministic election selects the active send epoch; delayed
+messages can still be decrypted using bounded archived receive epochs. Epoch
+selection does not replace signature verification or AEAD authentication and
+does not add an epoch field to the existing wire format.
 
-`X3DH:<prekey_id>:<alice_ephemeral_pub_b64>:<alice_ratchet_pub_b64>:<encrypted_payload_b64>`
+## Ratchet envelopes and receive persistence
 
-- **Format**: Plaintext parts separated by colons (`:`).
-- **Encrypted Payload**: Contains the message details (usually standard JSON `MessageEnvelope` representing the initial message or handshake ACK) encrypted via AES-GCM using the initial X3DH shared key.
+Established-session traffic uses:
 
----
-
-## 2. Double Ratchet (Per-Message Encryption)
-
-Once the X3DH handshake succeeds, both nodes transition to standard Double Ratchet mode. Every message is encrypted with a unique, one-time symmetric key.
-
-### 2.1 Wire Format
-A Double Ratchet envelope is serialized as:
-
-`DR:<header_and_ciphertext_b64>`
-
-The base64 encoded payload has the internal format:
-`<sender_ratchet_pub_b64>|<previous_chain_length>|<message_number>|<ciphertext>`
-
-- **Fields** separated by vertical pipes (`|`).
-- **Sender Ratchet Public Key**: Used by the receiver to step their DH ratchet forward if changed.
-- **PN (Previous Chain Length)**: The number of messages sent in the previous chain.
-- **N (Message Number)**: Index of the current message in the current sending chain.
-- **Ciphertext**: AES-GCM encrypted payload, containing the `MessageEnvelope`.
-
-### 2.2 Out-of-Order Message Handling (Skipped Keys)
-If a message is lost or received out of order, the receiver advances their ratchet and stores the skipped message keys in the local database (`skipped_keys` table) indexed by peer ID and message counter, allowing later decryption.
-
----
-
-## 3. Mailbox Protocol (Offline Storage)
-
-Relay nodes act as Mailbox storage for offline nodes.
-
-### 3.1 Store Message Command (Client to Relay)
-A client stores a message in another client's mailbox by sending a `STORE` line followed by the payload length prefix:
-
-```
-STORE <recipient_peer_id> <sender_pubkey_b64> <envelope_b64>
+```text
+DR:<base64_of_ratchet_payload>
 ```
 
-- **Sender Public Key**: Used by the relay to perform anti-spam checks (ensuring the sender has registered pre-keys).
-- **Envelope B64**: The X3DH or DR envelope wrapped inside a `SignedMailboxEnvelope`:
+The decoded ratchet payload is:
 
-```json
-{
-  "payload": "<ciphertext_envelope>",
-  "signature": "<signature_b64>",
-  "sender": "<sender_peer_id>"
-}
+```text
+<ratchet_public_key_b64>|<previous_chain_length>|<message_number>|<ciphertext_b64>
 ```
 
-### 3.2 Fetch Messages Command (Client to Relay)
-A client fetches their mailbox using a standard fetch query, and deletes processed messages after successful decryption to keep the relay storage clean.
+Counters, key encodings and message sizes are validated before processing. The
+receiver tries detached copies of bounded session candidates. A failed decrypt
+must not replace an active session, consume a skipped key or advance persisted
+ratchet state. After authentication and message validation, the receive path
+transactionally commits the envelope receipt, ratchet changes, skipped-key
+changes and durable delivery state. Replayed envelopes do not produce another
+user-visible delivery.
 
----
+Skipped keys are scoped to the peer, authenticated session epoch, ratchet public
+key and counter. Keep the receipt and session-epoch tables when backing up or
+migrating a database. Session recovery controls are described in the
+[upgrade guide](security-upgrade.md), including signed mailbox recovery requests
+and the restricted legacy direct-connection form.
 
-## 4. Group Chat Protocol
+The decrypted `MessageEnvelope` uses compact JSON field names:
 
-Group Chats are established using a peer-to-peer tree distribution with local group keys.
+| JSON field | Meaning |
+| --- | --- |
+| `i`, `t`, `c`, `n` | Message ID, type, content, Unix timestamp in nanoseconds |
+| `s`, `r` | Status and referenced message ID |
+| `u`, `g` | Optional sender alias and content signature |
+| `w`, `d` | Proof-of-work nonce and difficulty |
 
-### 4.1 Group Metadata Setup
-A group is uniquely identified by a group ID (`grp-<hash>`). The group creator publishes the metadata containing members list, roles, and signature.
+Types include `text`, `file`, `group`, `status`, silent `hshk_ack`,
+`profile_update`, and the legacy `profile_key_share` receiver. The sender alias
+is presentation data; authenticated peer identity determines the sender.
 
-### 4.2 Group Key Distribution
-Each member generates a local Ephemeral DH key pair and signs it. Members share group key history updates through direct E2EE sessions to establish cryptographic group consensus.
+## Mailbox storage, pagination and acknowledgement
+
+Mailbox commands are newline-delimited. Upgraded clients store messages using:
+
+```text
+STORE <message_hash> <recipient_coordinate> <sender_public_key_b64> <payload_b64>
+```
+
+`payload_b64` contains base64-encoded `SignedMailboxEnvelope` JSON with `payload`,
+`signature`, `w` and `d` fields. Its payload is the encrypted X3DH/DR envelope.
+The outer signature covers that payload and is checked using the supplied
+sender key. Mailbox verification also enforces proof of work and bounded input.
+The relay sees routing metadata and ciphertext, not the decrypted message.
+
+A paged fetch is:
+
+```text
+FETCH <recipient_coordinate> ACK AFTER=<durable_cursor>
+MSG <message_hash> <sender_public_key_b64> <payload_b64> <mailbox_row_id>
+...
+DONE <last_mailbox_row_id>
+ACK <accepted_hash_1> <accepted_hash_2>
+```
+
+When nothing from the page was accepted, the client sends `ACK_NONE`. FETCH and
+notification coordinates must match the authenticated requesting peer. The
+relay returns at most 200 rows in ascending ID order. Acknowledgements can only
+name hashes in that fetch snapshot; new arrivals are not purged by an earlier
+fetch. The client acknowledges accepted envelopes after durable processing and
+advances its cursor even past failed rows so one bad item cannot block newer
+messages. An empty page resets the cursor to zero, permitting retained failures
+to be retried on a later pass.
+
+Legacy fetch forms omit the cursor and row IDs. Legacy non-ACK fetches retain
+their historical purge semantics; upgraded clients use explicit per-hash ACKs.
+A notification wakes fetching; it is not itself a decrypted message or delivery
+receipt. Native fallback polling can be configured through the runtime/FFI
+`SetMailboxPollingInterval` API.
+
+## Groups, membership and sender keys
+
+Groups combine signed metadata, membership-authorized control messages and
+per-sender symmetric key state. Metadata signatures cover the canonical group
+state. The receive path checks the group identity, sender identity, signature
+and current membership before accepting a message. Legacy metadata that does
+not authenticate the required membership state remains rejected; it needs an
+authorized creator re-signing or a newly created group.
+
+`GroupMessage` contains `group_id`, `sender_id`, `payload` and `signature`.
+Control messages also bind `command_id` and `command_timestamp` into their
+signature. IDs are canonical 16-byte hexadecimal values; controls are checked
+against the accepted time window and stored durably for replay protection.
+Membership changes, role changes, key rotation and local delivery effects are
+applied transactionally. Persisted outbox work supports retries after an offline
+period or restart.
+
+Invitations (`GINVITE:<json>`), sender-key shares (`GKEY:...`) and direct key
+requests (`GCMD:GREQ:...`) travel through authenticated direct-message sessions.
+Invitations are built from one membership/key snapshot; sender and recipient
+must be authorized members. A new invitation contains only the current key.
+The join transaction completes before subscribing to the group topic. A
+membership removal rotates local sender-key state and prevents an unauthorized
+removed peer from receiving its replacement.
+
+GossipSub publication or mailbox acceptance alone does not establish that every
+group member received or read a message. The core status-message mechanism must
+not be interpreted as an aggregate group read receipt.
+
+## Profile metadata and encrypted avatar distribution
+
+Public profile PUBLISH/FETCH records expose a display name and avatar manifest
+CID, not the avatar decryption key. A fetched signed record must name the queried
+owner and verify against that peer's identity key. `FOUND_UNVERIFIED` relay cache
+records do not replace client metadata. Explicit fresh resolution includes the
+owner in its query candidates.
+
+`profile_update` carries the display name, current avatar CID and avatar key
+inside the existing E2EE message envelope. Profile refresh responses reuse that
+type so CID and key arrive together; receiving legacy key-only shares remains
+supported. On restart the node restores its own saved profile for authenticated
+responses. Broadcast work is bounded and completes under the caller's context;
+the FFI entry point dispatches it asynchronously under the node runtime.
+
+Refresh preserves known metadata and cached images on lookup failure. When
+available, an existing authenticated session can request a fresh profile through
+the mailbox. A changed public CID must not be decrypted using a stale key. An
+already shared avatar may be fetched from relay block caches while its owner is
+offline; a first-time recipient still needs an authenticated key share. Downloads
+use versioned cache paths and only attach a completed image if CID and key still
+match the stored profile.
+
+Bitswap backfills full connections that existed before its startup, preventing
+those peers from being missed by future-connection notifications. Completion
+cooldowns and retry state distinguish a successful avatar download from a failed
+or in-flight attempt.
+
+## Relay-only controls and compatibility
+
+Cluster events use HMAC authentication with the operator's `CLUSTER_SECRET`.
+Production clusters must override the built-in compatibility fallback with a
+high-entropy deployment secret shared only by that cluster's relays. The current
+code does not enforce that requirement automatically. TURN uses a separate
+server-side shared secret to derive short-lived coturn credentials; see the
+[operations guide](runtime-operations.md).
+
+Ledger v2 validation and offline migration are separate from runtime database
+schema migrations. Read the upgrade guide before changing ledger history,
+validator identities, database files or node identity keys. Existing walkthroughs
+and test reports in the repository describe earlier snapshots; use the current
+source and these linked guides for current protocol behavior.
