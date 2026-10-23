@@ -46,6 +46,15 @@ func main() {
 	isTUI := flag.Bool("tui", false, "Enable Terminal User Interface (TUI) mode")
 	flag.Parse()
 
+	// Cluster HMAC keys are only loaded by explicitly dedicated infrastructure
+	// relays. Validate the role and secret before creating directories, loading
+	// identities, opening storage, or starting networking.
+	clusterKey, configErr := loadClusterKey(*isDedicated, *isClientOnly, os.LookupEnv)
+	if configErr != nil {
+		fmt.Fprintf(os.Stderr, "invalid cluster configuration: %v\n", configErr)
+		os.Exit(2)
+	}
+
 	logger.SetDebug(*debug)
 
 	// 1. Identity & Directory Setup
@@ -184,7 +193,15 @@ func main() {
 	coreproto.SetupAliasService(host)
 	coreproto.SetupProfileService(host)
 	coreproto.SetupTimeService(host, *isDedicated)
-	coreproto.SetupClusterSync(ctx, host)
+	if clusterKey != nil {
+		if err := coreproto.SetupClusterSync(ctx, host, clusterKey); err != nil {
+			logger.Fatal().Err(err).Msg("Failed to setup cluster sync")
+		}
+		for i := range clusterKey {
+			clusterKey[i] = 0
+		}
+		clusterKey = nil
+	}
 	coreproto.InitializeBlockchain(ctx, host)
 
 	// Start the global sequential mailbox sync manager
@@ -377,4 +394,21 @@ func main() {
 
 	logger.Info().Msg("Shutting down Meshsage node...")
 	coreproto.ShutdownBlockchain()
+}
+
+func loadClusterKey(dedicated, clientOnly bool, lookupEnv func(string) (string, bool)) ([]byte, error) {
+	if dedicated && clientOnly {
+		return nil, fmt.Errorf("--dedicated cannot be combined with --client-only")
+	}
+	if !dedicated {
+		return nil, nil
+	}
+	if _, legacySet := lookupEnv("CLUSTER_SECRET"); legacySet {
+		return nil, fmt.Errorf("CLUSTER_SECRET is unsupported; configure CLUSTER_SECRET_FILE")
+	}
+	secretPath, configured := lookupEnv("CLUSTER_SECRET_FILE")
+	if !configured || secretPath == "" {
+		return nil, fmt.Errorf("dedicated relays require CLUSTER_SECRET_FILE")
+	}
+	return coreproto.LoadClusterSecretFile(secretPath)
 }

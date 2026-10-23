@@ -52,6 +52,14 @@ It is not a mobile APK version or a deployment record.
   node, live-client, TURN and offline migration verification commands.
 - Generate node identity files with mode 0600, exclusive creation, checked crypto
   errors and public-only command output.
+- Restrict HMAC cluster membership to explicitly dedicated infrastructure nodes.
+  Require a private, validated `CLUSTER_SECRET_FILE`, reject the legacy
+  `CLUSTER_SECRET` environment variable and remove the public built-in fallback;
+  ordinary, client-only, hybrid and FFI nodes cannot publish cluster events.
+- Keep the cluster key separate from TURN and end-to-end messaging keys. Rotate
+  it with all cluster members stopped and provisioned with the same replacement.
+- Remove the exported mutable cluster key; downstream infrastructure consumers
+  must load the protected file and use explicit HMAC verification during upgrade.
 
 ### Documentation and validation
 

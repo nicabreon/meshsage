@@ -600,10 +600,15 @@ func TestFCMTokenRegistrationEnd2End(t *testing.T) {
 	require.NoError(t, err)
 
 	// Join cluster sync GossipSub topic on relay
-	protocol.SetupClusterSync(ctx, hRelay)
+	corenet.IsDedicated = true
+	corenet.IsClientOnly = false
+	clusterKey := make([]byte, 32)
+	for i := range clusterKey {
+		clusterKey[i] = byte(i + 1)
+	}
+	require.NoError(t, protocol.SetupClusterSync(ctx, hRelay, clusterKey))
 
 	// Setup FCM registration handler on Dedicated Relay (force acts as Dedicated)
-	corenet.IsDedicated = true
 	protocol.SetupMailbox(hRelay, false)
 
 	// Connect Client to Relay
@@ -682,7 +687,7 @@ func TestFCMTokenRegistrationEnd2End(t *testing.T) {
 			var ev protocol.ClusterEvent
 			if err := json.Unmarshal(msg.Data, &ev); err == nil && ev.Type == "FCM_REGISTER" {
 				// Verify HMAC cluster signature
-				if protocol.VerifyClusterHMAC(ev, protocol.ClusterSecretKey) {
+				if protocol.VerifyClusterHMAC(ev, clusterKey) {
 					receivedEvent = ev
 					received <- true
 					return

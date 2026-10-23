@@ -194,14 +194,32 @@ those peers from being missed by future-connection notifications. Completion
 cooldowns and retry state distinguish a successful avatar download from a failed
 or in-flight attempt.
 
-## Relay-only controls and compatibility
+## Dedicated relay cluster controls and compatibility
 
-Cluster events use HMAC authentication with the operator's `CLUSTER_SECRET`.
-Production clusters must override the built-in compatibility fallback with a
-high-entropy deployment secret shared only by that cluster's relays. The current
-code does not enforce that requirement automatically. TURN uses a separate
-server-side shared secret to derive short-lived coturn credentials; see the
-[operations guide](runtime-operations.md).
+Only a node explicitly started in dedicated infrastructure mode joins the
+cluster metadata topic and can publish cluster events. Cluster events use
+HMAC-SHA256 with a secret loaded from `CLUSTER_SECRET_FILE`. Dedicated startup
+fails before identity loading, network startup or database initialization if
+the file is missing or fails validation. The loader requires a process-owned,
+regular, non-symlink file with owner-only `0600` or `0400` permissions and 64
+hexadecimal characters encoding 32 bytes, optionally followed by one newline.
+It rejects all-zero keys and keys made by repeating a 1-, 2-, 4-, 8- or
+16-byte pattern, but these checks do not establish the key's entropy. Generate
+the key with a cryptographically secure random source and provision every
+dedicated member of a cluster with the same high-entropy key file.
+
+Ordinary, client-only, hybrid and FFI nodes do not load this server key and
+cannot publish cluster events. The old source-bundled fallback was public and
+therefore could not authenticate cluster membership; dedicated startup rejects
+the legacy `CLUSTER_SECRET` environment variable. The cluster HMAC applies to
+metadata replication only. It does not protect message contents and does not
+replace or alter end-to-end encryption.
+
+TURN uses a separate server-side shared secret to derive short-lived coturn
+credentials; see the [operations guide](runtime-operations.md). For key file
+creation, process-manager setup and coordinated key rotation, see
+[runtime operations](runtime-operations.md) and the
+[security upgrade guide](security-upgrade.md).
 
 Ledger v2 validation and offline migration are separate from runtime database
 schema migrations. Read the upgrade guide before changing ledger history,

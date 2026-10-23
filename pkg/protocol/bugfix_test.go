@@ -254,7 +254,12 @@ func TestBUG04_StorageSessionWithRatchetKeys(t *testing.T) {
 // TestDESIGN07_ClusterEventHMAC memverifikasi pembuatan signature HMAC dan
 // validitas verifikasi tanda tangan tersebut pada ClusterEvent.
 func TestDESIGN07_ClusterEventHMAC(t *testing.T) {
-	key := []byte("test-cluster-secret-key-12345")
+	key := make([]byte, clusterSecretSize)
+	wrongKey := make([]byte, clusterSecretSize)
+	for i := range key {
+		key[i] = byte(i + 1)
+		wrongKey[i] = byte(i + 65)
+	}
 
 	event := ClusterEvent{
 		Type:    "MAILBOX_ADD",
@@ -274,7 +279,6 @@ func TestDESIGN07_ClusterEventHMAC(t *testing.T) {
 	assert.True(t, VerifyClusterHMAC(eventWithSig, key), "DESIGN-07: Verifikasi HMAC harus sukses dengan kunci yang benar")
 
 	// 2. Signature harus gagal dengan kunci yang salah
-	wrongKey := []byte("wrong-cluster-secret-key-999")
 	assert.False(t, VerifyClusterHMAC(eventWithSig, wrongKey), "DESIGN-07: Verifikasi HMAC harus gagal dengan kunci yang salah")
 
 	// 3. Signature harus gagal jika data event dimodifikasi setelah ditandatangani

@@ -22,6 +22,8 @@ codes are maintained separately.
 - Authenticated profile updates with coupled CID/key refresh, restart restoration,
   retryable avatar downloads and protection against stale download completion.
 - Optional short-lived TURN credential issuance over pinned relay connections.
+- Dedicated-only HMAC cluster metadata with a validated private key file; ordinary,
+  client-only, hybrid and FFI nodes do not load the key or publish cluster events.
 - Go CLI and SDK entry points, CGo FFI exports, migration and live verification
   tools, plus a private-file identity generator.
 
@@ -54,8 +56,11 @@ setup; see [runtime operations](docs/runtime-operations.md).
 - Follow [security upgrade and migration](docs/security-upgrade.md) before loading
   a legacy ledger or re-signing legacy group metadata. Startup does not silently
   rewrite an incompatible ledger or bypass a group signature failure.
-- Set a high-entropy `CLUSTER_SECRET` shared by the relays in each production
-  cluster. The legacy built-in fallback remains in source and must be overridden.
+- Provision one high-entropy cluster key file (`CLUSTER_SECRET_FILE`) to every
+  dedicated member. Dedicated startup rejects a missing, unsafe or invalid file
+  before identity, network or database initialization. The old `CLUSTER_SECRET`
+  variable and public built-in fallback are not accepted. Rotate all cluster
+  members together; ordinary/client/FFI nodes do not receive this server key.
 - Keep coturn's REST shared secret on trusted servers. Deploy coturn separately;
   the Go credential issuer does not create users through coturn's admin interface.
 - Relay availability, block retention and an authenticated key share determine

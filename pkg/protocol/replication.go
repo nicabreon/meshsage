@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"sync"
 	"time"
 
@@ -20,14 +19,6 @@ import (
 	corenet "github.com/nicabreon/meshsage/pkg/network"
 	corestore "github.com/nicabreon/meshsage/pkg/storage"
 )
-
-var ClusterSecretKey = []byte("default-p2p-cluster-secret-key-change-me")
-
-func init() {
-	if envKey := os.Getenv("CLUSTER_SECRET"); envKey != "" {
-		ClusterSecretKey = []byte(envKey)
-	}
-}
 
 const (
 	ReplicationProtocol = "/chirp/replicate/1.0.0"
@@ -46,6 +37,9 @@ type ClusterEvent struct {
 // GenerateClusterHMAC menghasilkan tanda tangan HMAC-SHA256 base64 untuk ClusterEvent.
 // Signature dihitung dari semua field selain field Signature itu sendiri.
 func GenerateClusterHMAC(event ClusterEvent, key []byte) string {
+	if len(key) < clusterSecretSize {
+		return ""
+	}
 	sigInput := ClusterEvent{
 		Type:    event.Type,
 		Hash:    event.Hash,
@@ -53,7 +47,10 @@ func GenerateClusterHMAC(event ClusterEvent, key []byte) string {
 		Payload: event.Payload,
 		Sender:  event.Sender,
 	}
-	data, _ := json.Marshal(sigInput)
+	data, err := json.Marshal(sigInput)
+	if err != nil {
+		return ""
+	}
 	mac := hmac.New(sha256.New, key)
 	mac.Write(data)
 	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
@@ -61,7 +58,7 @@ func GenerateClusterHMAC(event ClusterEvent, key []byte) string {
 
 // VerifyClusterHMAC memverifikasi apakah signature pada ClusterEvent cocok dengan HMAC dari data event.
 func VerifyClusterHMAC(event ClusterEvent, key []byte) bool {
-	if event.Signature == "" {
+	if len(key) < clusterSecretSize || event.Signature == "" {
 		return false
 	}
 	expectedSig := GenerateClusterHMAC(event, key)
@@ -165,50 +162,77 @@ func ReplicateFile(h host.Host, manifestCIDStr string) {
 	logger.Info().Msgf("Cached %d/%d chunks for %s!", fetched, len(manifest.Chunks), manifest.Name)
 }
 
+type clusterSyncRuntime struct {
+	topic *pubsub.Topic
+	key   []byte
+	ctx   context.Context
+}
+
 var (
-	clusterSyncTopic      *pubsub.Topic
-	clusterSyncTopicMutex sync.Mutex
+	clusterSyncRuntimeState *clusterSyncRuntime
+	clusterSyncRuntimeMutex sync.Mutex
 )
 
 func GetClusterSyncTopic() (*pubsub.Topic, error) {
-	clusterSyncTopicMutex.Lock()
-	defer clusterSyncTopicMutex.Unlock()
-
-	if clusterSyncTopic != nil {
-		return clusterSyncTopic, nil
+	clusterSyncRuntimeMutex.Lock()
+	defer clusterSyncRuntimeMutex.Unlock()
+	if clusterSyncRuntimeState == nil || clusterSyncRuntimeState.ctx.Err() != nil {
+		return nil, fmt.Errorf("cluster sync is not configured")
 	}
-
-	if corenet.GlobalPubSub == nil {
-		return nil, fmt.Errorf("GossipSub not initialized")
-	}
-
-	topic, err := corenet.GlobalPubSub.Join(ClusterSyncTopic)
-	if err != nil {
-		return nil, err
-	}
-
-	clusterSyncTopic = topic
-	return topic, nil
+	return clusterSyncRuntimeState.topic, nil
 }
 
-// SetupClusterSync joins the gossip topic for metadata replication
-func SetupClusterSync(ctx context.Context, h host.Host) {
-	if corenet.IsClientOnly {
-		logger.Info().Msg("Client-only node: skipping ClusterSync setup")
-		return
+// SetupClusterSync configures cluster HMAC replication with an explicit,
+// validated key. Callers should only invoke it for a dedicated infrastructure
+// relay; clients and ordinary nodes must not load the cluster key.
+func SetupClusterSync(ctx context.Context, h host.Host, key []byte) error {
+	if ctx == nil || ctx.Err() != nil {
+		return fmt.Errorf("cluster sync context is unavailable")
 	}
-
-	topic, err := GetClusterSyncTopic()
+	if h == nil {
+		return fmt.Errorf("cluster sync host is unavailable")
+	}
+	if !corenet.IsDedicated || corenet.IsClientOnly {
+		return fmt.Errorf("cluster sync is restricted to dedicated infrastructure relays")
+	}
+	if !validClusterKey(key) {
+		return fmt.Errorf("cluster sync key is invalid")
+	}
+	clusterSyncRuntimeMutex.Lock()
+	if clusterSyncRuntimeState != nil {
+		clusterSyncRuntimeMutex.Unlock()
+		return fmt.Errorf("cluster sync is already configured")
+	}
+	if corenet.GlobalPubSub == nil {
+		clusterSyncRuntimeMutex.Unlock()
+		return fmt.Errorf("GossipSub not initialized")
+	}
+	topic, err := corenet.GlobalPubSub.Join(ClusterSyncTopic)
 	if err != nil {
-		logger.Error().Err(err).Msg("Failed to join cluster sync GossipSub topic")
-		return
+		clusterSyncRuntimeMutex.Unlock()
+		return fmt.Errorf("join cluster sync topic: %w", err)
 	}
 	sub, err := topic.Subscribe()
 	if err != nil {
-		return
+		_ = topic.Close()
+		clusterSyncRuntimeMutex.Unlock()
+		return fmt.Errorf("subscribe to cluster sync topic: %w", err)
 	}
+	runtime := &clusterSyncRuntime{topic: topic, key: append([]byte(nil), key...), ctx: ctx}
+	clusterSyncRuntimeState = runtime
+	clusterSyncRuntimeMutex.Unlock()
 
 	go func() {
+		defer func() {
+			sub.Cancel()
+			_ = topic.Close()
+			clusterSyncRuntimeMutex.Lock()
+			if clusterSyncRuntimeState == runtime {
+				zeroBytes(clusterSyncRuntimeState.key)
+				clusterSyncRuntimeState = nil
+			}
+			clusterSyncRuntimeMutex.Unlock()
+		}()
 		for {
 			msg, err := sub.Next(ctx)
 			if err != nil {
@@ -224,7 +248,7 @@ func SetupClusterSync(ctx context.Context, h host.Host) {
 			}
 
 			// DESIGN-07 FIX: Verifikasi signature HMAC-SHA256 untuk cluster event
-			if !VerifyClusterHMAC(event, ClusterSecretKey) {
+			if !VerifyClusterHMAC(event, runtime.key) {
 				logger.Error().Str("type", event.Type).Str("peerID", msg.ReceivedFrom.String()).Msg("Invalid HMAC signature for cluster event")
 				continue
 			}
@@ -242,7 +266,7 @@ func SetupClusterSync(ctx context.Context, h host.Host) {
 					// event.Hash = KeyID, event.Payload = PublicKey, event.Sender = Signature
 					err := corestore.SavePreKey(event.OwnerID, event.Hash, event.Payload, "", event.Sender)
 					if err == nil {
-						logger.Info().Str("ownerID", event.OwnerID).Str("keyID", event.Hash[:8]).Msg("Synced pre-key from cluster")
+						logger.Info().Str("ownerID", event.OwnerID).Str("keyID", shortKeyID(event.Hash)).Msg("Synced pre-key from cluster")
 					}
 				}
 			case "PREKEY_CLEAR":
@@ -254,29 +278,46 @@ func SetupClusterSync(ctx context.Context, h host.Host) {
 			case "PREKEY_DELETE":
 				if event.Hash != "" {
 					_ = corestore.DeletePublicPreKeyByID(event.Hash)
-					logger.Info().Str("keyID", event.Hash[:8]).Msg("Synced pre-key delete from cluster (preserved private keys)")
+					logger.Info().Str("keyID", shortKeyID(event.Hash)).Msg("Synced pre-key delete from cluster (preserved private keys)")
 				}
 			}
 		}
 	}()
+	return nil
 }
 
 // BroadcastClusterEvent sends a metadata event to the entire cluster
 func BroadcastClusterEvent(ctx context.Context, event ClusterEvent) {
-	if corenet.IsClientOnly {
+	clusterSyncRuntimeMutex.Lock()
+	runtime := clusterSyncRuntimeState
+	if runtime == nil || runtime.ctx.Err() != nil || ctx == nil || ctx.Err() != nil {
+		clusterSyncRuntimeMutex.Unlock()
 		return
 	}
-	topic, err := GetClusterSyncTopic()
+	topic := runtime.topic
+	key := append([]byte(nil), runtime.key...)
+	clusterSyncRuntimeMutex.Unlock()
+	defer zeroBytes(key)
+
+	event.Signature = GenerateClusterHMAC(event, key)
+	if event.Signature == "" {
+		return
+	}
+
+	data, err := json.Marshal(event)
 	if err != nil {
-		logger.Error().Err(err).Msg("Failed to get cluster sync topic for broadcast")
 		return
 	}
+	if err := topic.Publish(ctx, data); err != nil {
+		logger.Debug().Err(err).Msg("Failed to publish cluster event")
+	}
+}
 
-	// DESIGN-07 FIX: Tambahkan signature HMAC sebelum melakukan broadcast
-	event.Signature = GenerateClusterHMAC(event, ClusterSecretKey)
-
-	data, _ := json.Marshal(event)
-	topic.Publish(ctx, data)
+func shortKeyID(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
 }
 
 // SendReplicationRequest sends a replicate command to a connected relay

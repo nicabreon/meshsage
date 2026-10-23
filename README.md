@@ -30,7 +30,7 @@ Native FFI builds are platform-specific and use CGo. The checked-in Android buil
 
 ## Security and compatibility
 
-Message contents are encrypted between peers; relays provide transport and store-and-forward services. Protect each node's identity and database files. For production relay clusters, set a high-entropy `CLUSTER_SECRET` and configure the same value on every relay in that cluster. A built-in compatibility fallback exists and must not be used for a production deployment. Blockchain v2 block-query protocols require the authenticated migration path for legacy ledgers. Review [security upgrade compatibility and migration](docs/security-upgrade.md) before upgrading an existing deployment.
+Message contents are encrypted between peers; relays provide transport and store-and-forward services. Protect each node's identity and database files. Only explicitly dedicated infrastructure nodes join the HMAC-authenticated relay metadata cluster. Each must load the same high-entropy cluster key from a protected `CLUSTER_SECRET_FILE`; ordinary, client-only, hybrid and FFI nodes do not need the server secret and cannot publish cluster events. This HMAC protects cluster metadata only and does not change end-to-end encryption. See [runtime operations](docs/runtime-operations.md) for provisioning and coordinated rotation. Blockchain v2 block-query protocols require the authenticated migration path for legacy ledgers. Review [security upgrade compatibility and migration](docs/security-upgrade.md) before upgrading an existing deployment.
 
 ## Protocol and implementation notes
 

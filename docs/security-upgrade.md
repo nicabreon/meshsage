@@ -181,6 +181,49 @@ does not embed the key. The owner ID is checked against the supplied public key
 before it is stored; clients also verify that identity binding before trusting
 the returned prekey signature.
 
+## Dedicated relay cluster key boundary
+
+Only explicitly dedicated infrastructure nodes join the HMAC-authenticated
+cluster metadata topic and can publish cluster events. Ordinary, client-only,
+hybrid and FFI nodes do not load the server key and cannot publish those events.
+Dedicated startup requires `CLUSTER_SECRET_FILE` and fails before identity
+loading, network startup or database initialization if the file is missing,
+unsafe or invalid. The file must be a process-owned regular file, not a symlink,
+with owner-only `0600` or `0400` permissions and 32 bytes encoded as 64
+hexadecimal characters, optionally followed by one newline. The loader rejects
+all-zero keys and keys made by repeating a 1-, 2-, 4-, 8- or 16-byte pattern;
+those checks do not establish entropy, so generate the key with a
+cryptographically secure random source. Dedicated startup rejects the legacy
+`CLUSTER_SECRET` environment variable.
+
+The earlier built-in cluster HMAC fallback was public in the software and could
+not authenticate membership in a private relay cluster: anyone with the source
+could produce an accepted MAC using that fallback. The updated dedicated-only
+file requirement removes that public shared key. Cluster HMAC authenticates
+cluster metadata only; it does not provide or replace end-to-end encryption.
+TURN shared secrets and messaging keys are separate credentials.
+
+For an existing three-relay cluster, generate one fresh, cluster-specific,
+cryptographically random 32-byte key on the provisioning VPS and provision the
+same protected file to all three dedicated members. Unset the legacy
+`CLUSTER_SECRET` variable in every process-manager configuration; do not convert
+or reuse its value.
+Stop all three, replace the key file, and restart them as a coordinated
+operation. Do not run mixed keys; cluster events do not have durable replay
+across a mixed-key transition. Preserve each relay's existing identity and
+database. Treat database, identity and key backups as private. See
+[runtime operations](runtime-operations.md) for secure file creation and
+process-manager configuration.
+
+The mutable exported `protocol.ClusterSecretKey` is removed, and
+`SetupClusterSync` now takes an explicit key and returns an error. Update
+downstream cluster consumers, including a separately deployed FCM daemon, to
+load the protected file with `LoadClusterSecretFile` and authenticate events
+with `VerifyClusterHMAC`. Stop and upgrade those consumers as part of the same
+rotation. Keeping an older consumer running with the public fallback would
+leave that consumer's authentication insecure and prevent it from accepting
+the new relays' events. Ordinary messaging clients do not receive this key.
+
 ## Profile metadata and avatar keys
 
 Public profile publication contains the display name and avatar CID, signed by
@@ -272,17 +315,7 @@ endpoint requires a coordinated client update. Nodes without the optional
 credential service can still return STUN configuration, but do not provide
 TURN credentials through this mechanism.
 
-## Cluster synchronization secret and review limits
-
-Cluster synchronization events are authenticated with HMAC-SHA256 using
-`CLUSTER_SECRET`. Operators must configure the same unique, high-entropy value
-on every relay in a cluster and use a different value for each independent
-deployment. The runtime still has an inherited built-in compatibility fallback
-when `CLUSTER_SECRET` is unset; that fallback is not a production secret. The
-code does not enforce a minimum length or entropy for this variable. If relays
-in one cluster use different values, they reject one another's cluster events
-and skip applying those updates. This documentation addition does not change
-the runtime fallback or deployment configuration.
+## Review limits
 
 No formal independent cryptographic audit of the Meshsage runtime has been
 performed. This compatibility and operations document describes current source

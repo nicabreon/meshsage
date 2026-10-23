@@ -420,7 +420,6 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 	coreproto.SetupPreKeyService(host)
 	coreproto.SetupAliasService(host)
 	coreproto.SetupProfileService(host)
-	coreproto.SetupClusterSync(globalCtx, host)
 	coreproto.SetupTimeService(host, !isClientOnly)
 	coreproto.InitializeBlockchain(globalCtx, host)
 

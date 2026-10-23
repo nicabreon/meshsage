@@ -29,27 +29,46 @@ Available `cmd/node` flags:
 | `-debug` | Enable detailed debug logs. |
 | `-tui` | Start the terminal user interface. |
 
-For example, start a dedicated relay with persistent files in a chosen data directory:
+For example, after provisioning the protected cluster key file described below, start a dedicated relay with persistent files in a chosen data directory:
 
 ```sh
-go run ./cmd/node -dedicated -force-public -port 4004 \
+CLUSTER_SECRET_FILE=/secure/path/cluster.secret \
+  go run ./cmd/node -dedicated -force-public -port 4004 \
   -identity /var/lib/meshsage/node.key \
   -db /var/lib/meshsage/node.db
 ```
 
 `-force-public` asserts a deployment condition; it does not configure DNS, firewall rules, coturn, or port forwarding. Confirm that the host and its network are prepared before advertising it as a public relay.
 
-### Relay cluster secret
+### Dedicated relay cluster key
 
-Production relay clusters must set a high-entropy `CLUSTER_SECRET`, with the same value configured on every relay in that cluster. The code retains a built-in compatibility fallback when the variable is unset; do not rely on that fallback in production. Generate and distribute the value through a secret manager or another protected channel, and inject it into each relay process environment. Do not commit it or include it in command-line arguments. To create a protected environment file for a deployment's secret manager to distribute to every relay:
+Only a node started explicitly with `-dedicated` joins the HMAC-authenticated infrastructure cluster and can publish cluster events. Ordinary, client-only, hybrid and FFI nodes do not need the server key and cannot publish those events. Dedicated-node startup requires `CLUSTER_SECRET_FILE`; it fails before identity loading, network startup or database initialization when the file is missing, unsafe or invalid. Dedicated startup also rejects the legacy `CLUSTER_SECRET` environment variable. Do not combine `-dedicated` with `-client-only`.
+
+Generate a unique key once for each independent cluster on the provisioning VPS, then deliver that same file securely to each of the three dedicated relays in that cluster. The file contains 64 hexadecimal characters representing 32 bytes, with an optional final newline. Generate those bytes with a cryptographically secure random source: the loader rejects all-zero keys and keys made by repeating a 1-, 2-, 4-, 8- or 16-byte pattern, but these checks do not establish the key's entropy. The file must be a process-owned regular file, not a symlink, readable only by its owner (`0600` or `0400`):
 
 ```sh
+set -e
 umask 077
-set -C  # Refuse to replace an existing deployment secret file.
-printf 'CLUSTER_SECRET=%s\n' "$(openssl rand -hex 32)" > /secure/path/meshsage.env
+( set -C; openssl rand -hex 32 > /secure/path/cluster.secret )
+chmod 600 /secure/path/cluster.secret
 ```
 
-Configure each relay service to load that environment file. If using a secret manager, store the generated value there and inject the identical value on every relay in the cluster. Keep the file out of source control and outside user-readable locations.
+The `set -C` redirection refuses to overwrite an existing file. Ensure the file is owned by the account that runs the relay process. Back up and distribute this file as a secret. Configure each dedicated relay to receive only the path in its process environment, for example:
+
+```sh
+CLUSTER_SECRET_FILE=/secure/path/cluster.secret \
+  go run ./cmd/node -dedicated -force-public \
+    -identity /var/lib/meshsage/node.key \
+    -db /var/lib/meshsage/node.db
+```
+
+Configure PM2 or another process manager with the `CLUSTER_SECRET_FILE` path only; do not store the secret value in its process configuration, source control, command-line arguments, or logs. The key is separate from the TURN shared secret and from all end-to-end messaging keys.
+
+The key authenticates cluster metadata events, not messages between users. It cannot replace or weaken end-to-end encryption. The old built-in fallback was public in the software, so anyone who knew the source could forge events authenticated with it; the dedicated-only file requirement removes that shared public trust key.
+
+Rotate using a fresh cryptographically random 32-byte key. Unset the legacy `CLUSTER_SECRET` variable in every process-manager configuration; do not convert or reuse its value. Stop all three relays, provision the same new key file to all of them, then restart them. Do not run mixed keys; cluster HMAC events are not durably replayed through a mixed-key transition. Preserve the existing node identities and databases during rotation. Treat database, identity and key backups as private and keep old and new secret backups protected according to the recovery plan.
+
+Include trusted cluster consumers, such as the separate FCM push daemon, in the same cutover. Those services must load the protected file with `protocol.LoadClusterSecretFile` and verify events with `protocol.VerifyClusterHMAC`; the exported mutable `ClusterSecretKey` has been removed. Upgrade their binaries before resuming notifications. An older consumer using the public fallback will reject the new relays' events and still accept forged events signed with the former public key. Give trusted consumers the file path through their process manager, while keeping the key out of ordinary messaging clients.
 
 ## TURN service and temporary credentials
 
@@ -58,18 +77,20 @@ The node exposes the TURN credential service only when it is started with `-dedi
 Create a secret file without printing its value, then set the service configuration in the dedicated relay's environment:
 
 ```sh
+set -e
 umask 077
 set -C  # Create once; do not replace an existing coturn shared secret.
 openssl rand -base64 48 > /secure/path/turn-shared-secret
 chmod 600 /secure/path/turn-shared-secret
 export MESH_TURN_SECRET_FILE=/secure/path/turn-shared-secret
 export MESH_TURN_URLS='turn:103.127.138.103:3478'
-go run ./cmd/node -dedicated -force-public \
+CLUSTER_SECRET_FILE=/secure/path/cluster.secret \
+  go run ./cmd/node -dedicated -force-public \
   -identity /var/lib/meshsage/node.key \
   -db /var/lib/meshsage/node.db
 ```
 
-The example uses the endpoint currently pinned by `pkg/turn` and is for an operator controlling that coturn deployment. For another deployment, update and distribute the client endpoint policy before changing this URL. Current clients reject other hosts or ports. `MESH_TURN_URLS` accepts one to four comma-separated `turn:` or `turns:` URLs without credentials, paths, query strings, or fragments. Keep the coturn realm consistent with the value passed to `turn-check`.
+This example uses the endpoint currently pinned by `pkg/turn` and is for an operator controlling that coturn deployment. For another deployment, update and distribute the client endpoint policy before changing this URL; clients reject other hosts or ports. `MESH_TURN_URLS` accepts one to four comma-separated `turn:` or `turns:` URLs without credentials, paths, query strings, or fragments. Keep the coturn realm consistent with the value passed to `turn-check`.
 
 Credential requests use the authenticated libp2p peer identity. Returned TURN REST credentials are short-lived (one hour), bound to that peer, and rate-limited per peer and service-wide. The shared secret stays on the dedicated relay and coturn; do not place it in client configuration, source files, or command-line arguments.
 
@@ -127,7 +148,8 @@ The iOS archive and Android shared libraries require their respective Apple SDK 
 ```sh
 mkdir -p /secure/path
 go run ./cmd/gen-key -out /secure/path/relay.key
-go run ./cmd/node -dedicated -identity /secure/path/relay.key \
+CLUSTER_SECRET_FILE=/secure/path/cluster.secret \
+  go run ./cmd/node -dedicated -identity /secure/path/relay.key \
   -db /var/lib/meshsage/node.db
 ```
 
