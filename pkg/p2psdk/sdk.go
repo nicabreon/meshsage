@@ -24,9 +24,10 @@ import (
 
 // Node represents the P2P stack instance.
 type Node struct {
-	host host.Host
-	ctx  context.Context
-	priv crypto.PrivKey
+	host   host.Host
+	ctx    context.Context
+	priv   crypto.PrivKey
+	cancel context.CancelFunc
 }
 
 var (
@@ -58,8 +59,17 @@ func InitNode(port C.int, dataDir *C.char) *C.char {
 		return cString("Node already initialized")
 	}
 
-	ctx := context.Background()
+	ctx, cancel := context.WithCancel(context.Background())
+	ok := false
+	defer func() {
+		if !ok {
+			cancel()
+		}
+	}()
 	path := goString(dataDir)
+	if err := os.MkdirAll(path, 0755); err != nil {
+		return cString(err.Error())
+	}
 	identityFile := filepath.Join(path, "identity.key")
 	dbFile := filepath.Join(path, "messages.db")
 
@@ -92,32 +102,47 @@ func InitNode(port C.int, dataDir *C.char) *C.char {
 		return cString(err.Error())
 	}
 
+	defer func() {
+		if !ok {
+			_ = h.Close()
+		}
+	}()
 	dhtRouting, err := corenet.SetupDHT(ctx, h)
 	if err != nil {
 		return cString(err.Error())
 	}
 
-	_ = corenet.SetupBitswap(ctx, h, dhtRouting, path)
-	_ = corenet.SetupPubSub(ctx, h)
-	_ = corestore.InitDatabase(dbFile)
-	if priv != nil {
-		if rawKeyBytes, err := priv.Raw(); err == nil {
-			corestore.SetDBEncryptionKey(rawKeyBytes)
-		}
+	raw, err := priv.Raw()
+	if err != nil {
+		return cString(err.Error())
+	}
+	corestore.SetDBEncryptionKey(raw)
+	if err := corestore.InitDatabase(dbFile); err != nil {
+		return cString(err.Error())
+	}
+	if err := corenet.SetupBitswap(ctx, h, dhtRouting, path); err != nil {
+		return cString(err.Error())
+	}
+	if err := corenet.SetupPubSub(ctx, h); err != nil {
+		return cString(err.Error())
 	}
 
+	coreproto.SetupPreKeyService(h)
 	coreproto.SetupMessaging(h)
 	coreproto.SetupMailbox(h, true)
 	coreproto.SetupAliasService(h)
 	coreproto.SetupProfileService(h)
 	_ = corenet.SetupDiscovery(ctx, h)
 
-	nodeInstance = &Node{host: h, ctx: ctx, priv: priv}
+	nodeInstance = &Node{host: h, ctx: ctx, priv: priv, cancel: cancel}
+	ok = true
 	return nil // Success
 }
 
 //export GetPeerID
 func GetPeerID() *C.char {
+	nodeMutex.Lock()
+	defer nodeMutex.Unlock()
 	if nodeInstance == nil {
 		return cString("")
 	}
@@ -126,6 +151,8 @@ func GetPeerID() *C.char {
 
 //export RegisterAlias
 func RegisterAlias(name *C.char) *C.char {
+	nodeMutex.Lock()
+	defer nodeMutex.Unlock()
 	if nodeInstance == nil {
 		return cString("Node not initialized")
 	}
@@ -138,6 +165,8 @@ func RegisterAlias(name *C.char) *C.char {
 
 //export ResolveAlias
 func ResolveAlias(name *C.char) *C.char {
+	nodeMutex.Lock()
+	defer nodeMutex.Unlock()
 	if nodeInstance == nil {
 		return cString("")
 	}
@@ -150,6 +179,8 @@ func ResolveAlias(name *C.char) *C.char {
 
 //export SendMessage
 func SendMessage(target *C.char, message *C.char) *C.char {
+	nodeMutex.Lock()
+	defer nodeMutex.Unlock()
 	if nodeInstance == nil {
 		return cString("Node not initialized")
 	}
@@ -179,6 +210,8 @@ func SendMessage(target *C.char, message *C.char) *C.char {
 
 //export CreateGroup
 func CreateGroup(groupID *C.char, membersCSV *C.char) *C.char {
+	nodeMutex.Lock()
+	defer nodeMutex.Unlock()
 	if nodeInstance == nil {
 		return cString("SDK not initialized")
 	}
@@ -195,6 +228,8 @@ func CreateGroup(groupID *C.char, membersCSV *C.char) *C.char {
 
 //export SendGroupMessage
 func SendGroupMessage(groupID *C.char, message *C.char) *C.char {
+	nodeMutex.Lock()
+	defer nodeMutex.Unlock()
 	if nodeInstance == nil {
 		return cString("SDK not initialized")
 	}
@@ -210,8 +245,14 @@ func SendGroupMessage(groupID *C.char, message *C.char) *C.char {
 
 //export StopNode
 func StopNode() {
+	nodeMutex.Lock()
+	defer nodeMutex.Unlock()
 	if nodeInstance != nil {
+		nodeInstance.cancel()
 		nodeInstance.host.Close()
+		if corestore.DB != nil {
+			_ = corestore.DB.Close()
+		}
 		nodeInstance = nil
 	}
 }

@@ -287,7 +287,7 @@ func SendReplicationRequest(ctx context.Context, h host.Host, manifestCID string
 	count := 0
 	for _, p := range peers {
 		dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		s, err := h.NewStream(dialCtx, p, ReplicationProtocol)
+		s, err := openMeshsageStream(dialCtx, h, p, ReplicationProtocol)
 		cancel()
 		if err == nil {
 			_ = s.SetWriteDeadline(time.Now().Add(2 * time.Second))

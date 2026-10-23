@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	_ "modernc.org/sqlite"
 	"github.com/nicabreon/meshsage/pkg/logger"
+	_ "modernc.org/sqlite"
 )
 
 // DB is the global SQLite database connection. All storage functions use this handle.
@@ -74,6 +74,12 @@ func InitDatabase(dbPath string) error {
 		timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
 		expires_at DATETIME DEFAULT (datetime('now', '+7 days'))
 	);
+	CREATE TABLE IF NOT EXISTS mailbox_fetch_cursors (
+		recipient_id TEXT NOT NULL,
+		relay_id TEXT NOT NULL,
+		last_id INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (recipient_id, relay_id)
+	);
 	
 	-- Create block_metadata table for Garbage Collection
 	CREATE TABLE IF NOT EXISTS block_metadata (
@@ -88,7 +94,12 @@ func InitDatabase(dbPath string) error {
 		public_key TEXT NOT NULL,
 		private_key TEXT,
 		signature TEXT NOT NULL,
+		public_consumed INTEGER NOT NULL DEFAULT 0,
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+	CREATE TABLE IF NOT EXISTS prekey_owners (
+		owner_id TEXT PRIMARY KEY,
+		public_key TEXT NOT NULL
 	);
 	
 	-- Create sessions table for Double Ratchet state
@@ -105,7 +116,31 @@ func InitDatabase(dbPath string) error {
 		m INTEGER DEFAULT 0,
 		pn INTEGER DEFAULT 0,
 		outbound_msgs_since_ratchet INTEGER DEFAULT 0,
-		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		epoch_id TEXT NOT NULL DEFAULT '',
+		initiator_id TEXT NOT NULL DEFAULT '',
+		handshake_time INTEGER NOT NULL DEFAULT 0
+	);
+
+	CREATE TABLE IF NOT EXISTS session_epochs (
+		peer_id TEXT NOT NULL,
+		epoch_id TEXT NOT NULL,
+		initiator_id TEXT NOT NULL DEFAULT '',
+		handshake_time INTEGER NOT NULL DEFAULT 0,
+		remote_identity_key TEXT,
+		root_key TEXT,
+		send_chain_key TEXT,
+		recv_chain_key TEXT,
+		remote_ratchet_pubkey TEXT,
+		local_ratchet_privkey TEXT,
+		local_ratchet_pubkey TEXT,
+		n INTEGER DEFAULT 0,
+		m INTEGER DEFAULT 0,
+		pn INTEGER DEFAULT 0,
+		outbound_msgs_since_ratchet INTEGER DEFAULT 0,
+		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		archived_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		PRIMARY KEY(peer_id, epoch_id)
 	);
 
 	-- Create skipped_keys_v2 table for out-of-order messages (isolated by ratchet epoch)
@@ -116,6 +151,15 @@ func InitDatabase(dbPath string) error {
 		msg_key TEXT,
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 		PRIMARY KEY (peer_id, ratchet_pub, counter)
+	);
+	CREATE TABLE IF NOT EXISTS skipped_keys_epochs (
+		peer_id TEXT NOT NULL,
+		epoch_id TEXT NOT NULL,
+		ratchet_pub TEXT NOT NULL,
+		counter INTEGER NOT NULL,
+		msg_key TEXT NOT NULL,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		PRIMARY KEY(peer_id, epoch_id, ratchet_pub, counter)
 	);
 
 	-- 7. Group Sender Keys (Keys received from others)
@@ -203,6 +247,13 @@ func InitDatabase(dbPath string) error {
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	);
 
+	CREATE TABLE IF NOT EXISTS pending_received_envelopes (
+		envelope_hash TEXT PRIMARY KEY,
+		peer_id TEXT NOT NULL,
+		plaintext TEXT NOT NULL,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+
 	-- 13. Persistent profile registry cache
 	CREATE TABLE IF NOT EXISTS profile_store (
 		peer_id TEXT PRIMARY KEY,
@@ -221,6 +272,7 @@ func InitDatabase(dbPath string) error {
 		timestamp INTEGER NOT NULL,
 		validator_peer_id TEXT NOT NULL,
 		validator_signature TEXT NOT NULL,
+		transactions_hash TEXT NOT NULL DEFAULT '',
 		transactions_json TEXT NOT NULL
 	);`
 
@@ -235,6 +287,14 @@ func InitDatabase(dbPath string) error {
 	_, _ = DB.Exec("ALTER TABLE messages ADD COLUMN msg_type TEXT;")
 	_ = EnsureColumn("messages", "status", "TEXT DEFAULT 'unread'")
 	_, _ = DB.Exec("ALTER TABLE sessions ADD COLUMN outbound_msgs_since_ratchet INTEGER DEFAULT 0;")
+	for _, col := range []struct{ name, definition string }{{"epoch_id", "TEXT NOT NULL DEFAULT ''"}, {"initiator_id", "TEXT NOT NULL DEFAULT ''"}, {"handshake_time", "INTEGER NOT NULL DEFAULT 0"}} {
+		if err := EnsureColumn("sessions", col.name, col.definition); err != nil {
+			return fmt.Errorf("failed to migrate session metadata: %w", err)
+		}
+	}
+	if err := EnsureColumn("prekeys", "public_consumed", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("failed to migrate prekey consumption state: %w", err)
+	}
 
 	// Database versioning & migration runner
 	var currentVersion int
@@ -254,7 +314,7 @@ func InitDatabase(dbPath string) error {
 	// Future migrations go here:
 	if currentVersion < 2 {
 		logger.Info().Msg("Running database migration to version 2...")
-		
+
 		// Drop deprecated legacy group_members table
 		_, err = DB.Exec("DROP TABLE IF EXISTS group_members;")
 		if err != nil {
@@ -306,12 +366,31 @@ func InitDatabase(dbPath string) error {
 		logger.Info().Msg("Database migration to version 3 completed successfully")
 	}
 
+	if currentVersion < 4 {
+		// Preserve existing blocks as legacy rows. Their validators did not sign a
+		// transaction commitment, so computing one locally would not authenticate it.
+		if err := EnsureColumn("blockchain_blocks", "transactions_hash", "TEXT NOT NULL DEFAULT ''"); err != nil {
+			return fmt.Errorf("failed to migrate blockchain transaction commitments: %w", err)
+		}
+		if _, err := DB.Exec("PRAGMA user_version = 4;"); err != nil {
+			return fmt.Errorf("failed to update user_version to 4: %w", err)
+		}
+	}
+
 	// Performance & Concurrency Tuning (applied again after schema creation)
 	DB.Exec("PRAGMA journal_mode = WAL;")
 	DB.Exec("PRAGMA synchronous = NORMAL;")
 	DB.Exec("PRAGMA busy_timeout = 10000;")
 	DB.Exec("PRAGMA wal_checkpoint(PASSIVE);")
 	DB.SetMaxOpenConns(1)
+	if err := createGroupControlSchema(); err != nil {
+		return fmt.Errorf("failed to create group command replay schema: %w", err)
+	}
+	if len(DBEncryptionKey) == 32 {
+		if err := MigrateSecretColumns(); err != nil {
+			return fmt.Errorf("failed to encrypt legacy secret columns: %w", err)
+		}
+	}
 
 	return nil
 }
@@ -341,6 +420,13 @@ func EnsureColumn(tableName, columnName, columnDefinition string) error {
 			exists = true
 			break
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	// Free the single database connection before attempting ALTER TABLE.
+	if err := rows.Close(); err != nil {
+		return err
 	}
 
 	if !exists {

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"github.com/ipfs/boxo/bitswap"
+	bitswapnetwork "github.com/ipfs/boxo/bitswap/network"
 	"github.com/ipfs/boxo/bitswap/network/bsnet"
 	"github.com/ipfs/boxo/blockservice"
 	"github.com/ipfs/boxo/blockstore"
@@ -14,6 +15,9 @@ import (
 	"github.com/ipfs/go-datastore/query"
 	"github.com/libp2p/go-libp2p-kad-dht"
 	"github.com/libp2p/go-libp2p/core/host"
+	corenetwork "github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/routing"
 	"github.com/nicabreon/meshsage/pkg/logger"
 )
 
@@ -40,15 +44,48 @@ func SetupBitswap(ctx context.Context, h host.Host, dhtRouting *dht.IpfsDHT, dat
 
 	GlobalBlockStore = blockstore.NewBlockstore(ds)
 
-	networkAdapter := bsnet.NewFromIpfsHost(h)
-
-	// Correct order for boxo/bitswap: New(ctx, network, routing, blockstore)
-	exchange := bitswap.New(ctx, networkAdapter, dhtRouting, GlobalBlockStore)
+	exchange := newBitswapWithPeerBackfill(ctx, h, dhtRouting, GlobalBlockStore)
 
 	GlobalBlockService = blockservice.New(GlobalBlockStore, exchange)
 
 	logger.Debug().Msg("Distributed Cluster Storage Engine (Bitswap) initialized")
 	return nil
+}
+
+// newBitswapWithPeerBackfill registers Bitswap's network notifications before
+// seeding its connection manager from the host's current full connections.
+// Boxo's ConnectEventManager deduplicates concurrent Connected notifications,
+// so this closes the registration/snapshot race without disrupting peers.
+func newBitswapWithPeerBackfill(
+	ctx context.Context,
+	h host.Host,
+	providerFinder routing.ContentDiscovery,
+	store blockstore.Blockstore,
+) *bitswap.Bitswap {
+	connectEvents := bitswapnetwork.NewConnectEventManager()
+	networkAdapter := bsnet.NewFromIpfsHost(h, bsnet.WithConnectEventManager(connectEvents))
+	exchange := bitswap.New(ctx, networkAdapter, providerFinder, store)
+
+	for _, p := range h.Network().Peers() {
+		if hasFullConnection(h.Network(), p) {
+			connectEvents.Connected(p)
+			// Repair the narrow race where a disconnect notification arrived
+			// before Connected was queued from this snapshot.
+			if !hasFullConnection(h.Network(), p) {
+				connectEvents.Disconnected(p)
+			}
+		}
+	}
+	return exchange
+}
+
+func hasFullConnection(n corenetwork.Network, p peer.ID) bool {
+	for _, conn := range n.ConnsToPeer(p) {
+		if !conn.Stat().Limited {
+			return true
+		}
+	}
+	return false
 }
 
 type FileDatastore struct {
@@ -167,4 +204,3 @@ func (b *basicBatch) Delete(ctx context.Context, key datastore.Key) error {
 func (b *basicBatch) Commit(ctx context.Context) error {
 	return nil
 }
-

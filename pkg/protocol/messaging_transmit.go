@@ -4,10 +4,13 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -33,11 +36,13 @@ var (
 	x3dhInitiateCooldown sync.Map // map[string]time.Time
 )
 
+const x3dhInitiateInterval = 5 * time.Second
+
 // pendingDirectQueue holds envelopes that failed direct delivery due to
 // a stale or transitioning connection (e.g. WiFi → mobile data switch).
 // They are retried via DrainPendingDirectQueue when the peer reconnects.
 type pendingDirectEntry struct {
-	envelope  string    // finalWireEnvelope ready to transmit
+	envelope   string // finalWireEnvelope ready to transmit
 	enqueuedAt time.Time
 }
 
@@ -103,7 +108,11 @@ func DrainPendingDirectQueue(ctx context.Context, h host.Host, targetID peer.ID)
 
 	for _, env := range toSend {
 		// Small delay between retries to let the new connection stabilise
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
 		if err := transmitEnvelope(ctx, h, targetID, env); err != nil {
 			logger.Warn().
 				Err(err).
@@ -168,7 +177,13 @@ func SendMessage(ctx context.Context, h host.Host, priv crypto.PrivKey, target p
 	virtualTime := GetVirtualTime()
 	msgID := fmt.Sprintf("%x", sha256.Sum256([]byte(msg+virtualTime.String())))[:8]
 	dataToSign := []byte(msg + msgID)
-	sigBytes, _ := priv.Sign(dataToSign)
+	if priv == nil {
+		return "", fmt.Errorf("local identity key unavailable")
+	}
+	sigBytes, err := priv.Sign(dataToSign)
+	if err != nil {
+		return "", err
+	}
 	sigB64 := base64.StdEncoding.EncodeToString(sigBytes)
 
 	senderAlias, _ := corestore.FindAliasByPeerID(h.ID().String())
@@ -194,6 +209,12 @@ func SendMessage(ctx context.Context, h host.Host, priv crypto.PrivKey, target p
 }
 
 func PrepareSecureEnvelope(ctx context.Context, h host.Host, priv crypto.PrivKey, targetID peer.ID, jsonPayload []byte) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if h == nil || targetID == "" || len(jsonPayload) > corecrypto.MaxPlaintextSize {
+		return "", fmt.Errorf("invalid secure envelope input")
+	}
 	startPrep := time.Now()
 	defer func() {
 		logger.Info().Str("target", targetID.String()).Dur("elapsed", time.Since(startPrep)).Msg("LOG_STEP: PrepareSecureEnvelope completed")
@@ -203,58 +224,41 @@ func PrepareSecureEnvelope(ctx context.Context, h host.Host, priv crypto.PrivKey
 	sessionMu := getSessionLock(targetID.String())
 	sessionMu.Lock()
 	defer sessionMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 
 	// 1. Cek apakah sudah punya sesi aktif (Session Cache)
-	remoteIdentityB64, rootB64, sendB64, recvB64, remoteRatchetB64, localRatchetPrivB64, localRatchetPubB64, n, m, pn, outboundMsgsSinceRatchet, err := corestore.LoadSession(targetID.String())
-	if err == nil && rootB64 != "" {
-		// Sesi Aktif Ditemukan!
-		rootKey, _ := base64.StdEncoding.DecodeString(rootB64)
-		sendChain, _ := base64.StdEncoding.DecodeString(sendB64)
-		recvChain, _ := base64.StdEncoding.DecodeString(recvB64)
-		remoteRatchetPub, _ := base64.StdEncoding.DecodeString(remoteRatchetB64)
-		localRatchetPriv, _ := base64.StdEncoding.DecodeString(localRatchetPrivB64)
-		localRatchetPub, _ := base64.StdEncoding.DecodeString(localRatchetPubB64)
-
-		if len(sendChain) == 0 {
-			sendChain = rootKey
+	stored, err := corestore.LoadSessionState(targetID.String())
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	if err == nil && stored.RootKey != "" {
+		session, err := decodeStoredRatchet(stored)
+		if err != nil {
+			return "", err
 		}
-
-		session := &corecrypto.SessionState{
-			PeerID:                       targetID.String(),
-			RemoteIdentityKey:            []byte(remoteIdentityB64),
-			RootKey:                      rootKey,
-			SendChainKey:                 sendChain,
-			RecvChainKey:                 recvChain,
-			RemoteRatchetPubkey:          remoteRatchetPub,
-			LocalRatchetPrivkey:          localRatchetPriv,
-			LocalRatchetPubkey:           localRatchetPub,
-			N:                            n,
-			M:                            m,
-			PN:                           pn,
-			OutboundMessagesSinceRatchet: outboundMsgsSinceRatchet,
+		if len(session.SendChainKey) == 0 {
+			session.SendChainKey = session.RootKey
 		}
-
 		ciphertext, err := session.EncryptWithRatchet(string(jsonPayload))
-		if err == nil {
-			// Save updated state
-			corestore.SaveSession(targetID.String(), remoteIdentityB64,
-				base64.StdEncoding.EncodeToString(session.RootKey),
-				base64.StdEncoding.EncodeToString(session.SendChainKey),
-				base64.StdEncoding.EncodeToString(session.RecvChainKey),
-				base64.StdEncoding.EncodeToString(session.RemoteRatchetPubkey),
-				base64.StdEncoding.EncodeToString(session.LocalRatchetPrivkey),
-				base64.StdEncoding.EncodeToString(session.LocalRatchetPubkey),
-				session.N, session.M, session.PN, session.OutboundMessagesSinceRatchet)
-
-			finalWireEnvelope := fmt.Sprintf("DR:%s", base64.StdEncoding.EncodeToString([]byte(ciphertext)))
-			return finalWireEnvelope, nil
+		if err != nil {
+			return "", err
 		}
+		finalWireEnvelope := fmt.Sprintf("DR:%s", base64.StdEncoding.EncodeToString([]byte(ciphertext)))
+		if len(finalWireEnvelope) > MaxMessageSize {
+			return "", fmt.Errorf("secure envelope exceeds maximum size")
+		}
+		if err := corestore.SaveSessionState(*updatedStoredRatchet(stored, session)); err != nil {
+			return "", err
+		}
+		return finalWireEnvelope, nil
 	}
 
 	// 2. Jika tidak ada sesi, lakukan alur X3DH
 	now := time.Now()
 	if lastVal, ok := x3dhInitiateCooldown.Load(targetID.String()); ok {
-		if lastTime, ok := lastVal.(time.Time); ok && now.Sub(lastTime) < 5*time.Second {
+		if lastTime, ok := lastVal.(time.Time); ok && now.Sub(lastTime) < x3dhInitiateInterval {
 			logger.Debug().Str("target", targetID.String()).Msg("X3DH handshake skipped (cooldown active to prevent spam)")
 			return "", fmt.Errorf("X3DH handshake cooldown active")
 		}
@@ -317,7 +321,10 @@ func PrepareSecureEnvelope(ctx context.Context, h host.Host, priv crypto.PrivKey
 		return "", err
 	}
 
-	peerPubKeyBytes, _ := base64.StdEncoding.DecodeString(pubKeyB64)
+	peerPubKeyBytes, err := base64.StdEncoding.Strict().DecodeString(pubKeyB64)
+	if err != nil {
+		return "", err
+	}
 	aesKey, err := corecrypto.DeriveSharedSecret(ePriv, peerPubKeyBytes)
 	if err != nil {
 		return "", err
@@ -347,16 +354,10 @@ func PrepareSecureEnvelope(ctx context.Context, h host.Host, priv crypto.PrivKey
 	senderRatchetPrivB64 := base64.StdEncoding.EncodeToString(localRatchetPriv)
 	senderRatchetPubB64Out := base64.StdEncoding.EncodeToString(localRatchetPub)
 
-	logger.Info().Str("peerID", FormatPeerID(targetID.String())).Str("rootKey", senderRootKeyB64[:6]).Msg("X3DH HANDSHAKE: Saving Initial Session with Ratchet Keys")
+	logger.Info().Str("peerID", FormatPeerID(targetID.String())).Msg("X3DH HANDSHAKE: Saving Initial Session with Ratchet Keys")
 	TrackHandshake() // Track X3DH handshake
-	// BUG-1 FIX: Sender side — clear stale skipped keys before establishing new session.
-	if clearErr := corestore.ClearSkippedKeys(targetID.String()); clearErr != nil {
-		logger.Warn().Err(clearErr).Str("targetID", targetID.String()).Msg("X3DH SEND: Failed to clear stale skipped keys")
-	} else {
-		logger.Debug().Str("targetID", targetID.String()).Msg("X3DH SEND: Cleared stale skipped keys for new session")
-	}
-	// Simpan session dengan SendChainKey terisi, RecvChainKey kosong, dan RemoteRatchetPubkey = pubKeyB64
-	corestore.SaveSession(targetID.String(), pubKeyB64, senderRootKeyB64, senderSendChainB64, "", pubKeyB64, senderRatchetPrivB64, senderRatchetPubB64Out, 0, 0, 0, 0)
+	// A new handshake has its own skipped-key namespace. Other authenticated
+	// epochs remain available for messages that are still in flight.
 
 	// Sertakan localRatchetPub di dalam payload agar receiver bisa init RecvChainKey
 	ePubB64 := base64.StdEncoding.EncodeToString(ePub)
@@ -367,11 +368,24 @@ func PrepareSecureEnvelope(ctx context.Context, h host.Host, priv crypto.PrivKey
 
 	// Format: X3DH:keyID:ePub:senderRatchetPub:encryptedPayload
 	finalWireEnvelope := fmt.Sprintf("X3DH:%s:%s:%s:%s", keyID, ePubB64, senderRatchetPubB64Out, base64.StdEncoding.EncodeToString(encryptedBytes))
+	if len(finalWireEnvelope) > MaxMessageSize {
+		return "", fmt.Errorf("secure envelope exceeds maximum size")
+	}
+	if err := corestore.SaveNewSession(corestore.StoredSession{
+		PeerID: targetID.String(), RemoteIdentityKey: pubKeyB64, RootKey: senderRootKeyB64, SendChainKey: senderSendChainB64,
+		RemoteRatchetPub: pubKeyB64, LocalRatchetPriv: senderRatchetPrivB64, LocalRatchetPub: senderRatchetPubB64Out,
+		EpochID: x3dhEpochID(h.ID(), targetID, keyID, ePubB64, senderRatchetPubB64Out), InitiatorID: h.ID().String(),
+	}); err != nil {
+		return "", err
+	}
 	return finalWireEnvelope, nil
 }
 
 func sendSecureEnvelope(ctx context.Context, h host.Host, priv crypto.PrivKey, targetID peer.ID, env MessageEnvelope) error {
-	jsonPayload, _ := json.Marshal(env)
+	jsonPayload, err := json.Marshal(env)
+	if err != nil {
+		return err
+	}
 	finalWireEnvelope, err := PrepareSecureEnvelope(ctx, h, priv, targetID, jsonPayload)
 	if err != nil {
 		return err
@@ -423,7 +437,7 @@ func MeasureAndRecordDialTimeout(ctx context.Context, h host.Host, target peer.I
 		logger.Info().Str("target", target.String()).Msg("LOG_STEP: MeasureAndRecordDialTimeout: Initiating test stream to measure latency...")
 		start := time.Now()
 		dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		s, err := h.NewStream(dialCtx, target, "/ipfs/ping/1.0.0")
+		s, err := openMeshsageStream(dialCtx, h, target, "/ipfs/ping/1.0.0")
 		cancel()
 
 		if err == nil {
@@ -577,6 +591,12 @@ func getPeerDialTimeout(ctx context.Context, h host.Host, target peer.ID) time.D
 }
 
 func transmitEnvelope(ctx context.Context, h host.Host, target peer.ID, finalWireEnvelope string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if h == nil || target == "" || len(finalWireEnvelope) == 0 || len(finalWireEnvelope) > MaxMessageSize {
+		return fmt.Errorf("invalid envelope or maximum message size exceeded")
+	}
 	startTransmit := time.Now()
 	defer func() {
 		logger.Info().Str("target", target.String()).Dur("elapsed", time.Since(startTransmit)).Msg("LOG_STEP: transmitEnvelope completed")
@@ -584,7 +604,9 @@ func transmitEnvelope(ctx context.Context, h host.Host, target peer.ID, finalWir
 
 	if target == h.ID() {
 		logger.Info().Msg("transmitEnvelope: Self-message detected, processing locally without network dial")
-		go ProcessSecureEnvelope(ctx, h, h.ID(), finalWireEnvelope, "")
+		if !ProcessSecureEnvelope(ctx, h, h.ID(), finalWireEnvelope, "") {
+			return fmt.Errorf("local envelope processing failed")
+		}
 		return nil
 	}
 
@@ -606,7 +628,7 @@ func transmitEnvelope(ctx context.Context, h host.Host, target peer.ID, finalWir
 
 		startDial := time.Now()
 		dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
-		s, err = h.NewStream(dialCtx, target, MessagingProtocolID)
+		s, err = openMeshsageStream(dialCtx, h, target, MessagingProtocolID)
 		cancel()
 		logger.Info().Str("target", target.String()).Dur("elapsed", time.Since(startDial)).Err(err).Msg("LOG_STEP: transmitEnvelope: NewStream dial finished")
 
@@ -616,7 +638,7 @@ func transmitEnvelope(ctx context.Context, h host.Host, target peer.ID, finalWir
 			startWrite := time.Now()
 			errWrite := binary.Write(s, binary.LittleEndian, uint32(len(finalWireEnvelope)))
 			if errWrite == nil {
-				_, errWrite = s.Write([]byte(finalWireEnvelope))
+				_, errWrite = io.Copy(s, strings.NewReader(finalWireEnvelope))
 			}
 			logger.Info().Str("target", target.String()).Dur("elapsed", time.Since(startWrite)).Err(errWrite).Msg("LOG_STEP: transmitEnvelope: stream Write finished")
 
@@ -625,7 +647,7 @@ func transmitEnvelope(ctx context.Context, h host.Host, target peer.ID, finalWir
 				respReader := bufio.NewReader(s)
 				s.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
 				startAck := time.Now()
-				resp, errRead := respReader.ReadString('\n')
+				resp, errRead := readBoundedLine(respReader, 4096)
 				logger.Info().Str("target", target.String()).Dur("elapsed", time.Since(startAck)).Err(errRead).Msg("LOG_STEP: transmitEnvelope: stream Read ACK finished")
 				if errRead != nil || strings.TrimSpace(resp) != "OK" {
 					errWrite = fmt.Errorf("did not receive ACK from target: %v", errRead)
@@ -695,19 +717,29 @@ func transmitEnvelope(ctx context.Context, h host.Host, target peer.ID, finalWir
 	}
 
 	// Wrap envelope with standard signature for spam-proof mailbox storage
-	sigWrapped, errSig := WrapEnvelopeWithSignature(h.Peerstore().PrivKey(h.ID()), finalWireEnvelope)
-	if errSig == nil {
-		finalWireEnvelope = sigWrapped
-	} else {
-		logger.Warn().Err(errSig).Msg("Failed to wrap envelope with standard signature, sending unwrapped")
+	priv := h.Peerstore().PrivKey(h.ID())
+	if priv == nil {
+		return fmt.Errorf("local identity key unavailable for mailbox signing")
+	}
+	sigWrapped, errSig := WrapEnvelopeWithSignature(priv, finalWireEnvelope)
+	if errSig != nil {
+		return fmt.Errorf("failed to sign mailbox envelope: %w", errSig)
+	}
+	finalWireEnvelope = sigWrapped
+	if len(finalWireEnvelope) > MaxMessageSize {
+		return fmt.Errorf("signed envelope exceeds maximum message size")
 	}
 
 	encodedEnvelope := base64.StdEncoding.EncodeToString([]byte(finalWireEnvelope))
 	// Pass the actual marshalled public key (not the peer ID string) so the
 	// receiver can correctly reconstruct the sender peer ID when fetching from mailbox.
-	pubKeyBytes, errMarshal := crypto.MarshalPublicKey(h.Peerstore().PubKey(h.ID()))
+	pub := h.Peerstore().PubKey(h.ID())
+	if pub == nil {
+		return fmt.Errorf("local identity public key unavailable")
+	}
+	pubKeyBytes, errMarshal := crypto.MarshalPublicKey(pub)
 	if errMarshal != nil {
-		pubKeyBytes, _ = h.ID().MarshalBinary() // fallback: use raw peer ID bytes
+		return fmt.Errorf("failed to marshal sender identity: %w", errMarshal)
 	}
 	senderPubkeyB64 := base64.StdEncoding.EncodeToString(pubKeyBytes)
 
@@ -715,19 +747,14 @@ func transmitEnvelope(ctx context.Context, h host.Host, target peer.ID, finalWir
 		Str("peerID", target.String()).
 		Msg(">>> TARGET OFFLINE/UNREACHABLE: Storing message in offline mailbox")
 
-	// Run mailbox storage in the background to avoid blocking the FFI / UI thread
-	go func() {
-		bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		err := StoreOfflineMessage(bgCtx, h, target, senderPubkeyB64, encodedEnvelope)
-		if err != nil {
-			logger.Warn().Err(err).Str("target", target.String()).Msg("Background StoreOfflineMessage failed")
-		} else {
-			logger.Info().
-				Str("peerID", target.String()).
-				Msg(">>> OFFLINE MAILBOX UPLOAD SUCCESSFUL")
-		}
-	}()
+	// Return the actual storage outcome so callers do not mark a message sent
+	// while a background upload fails. Cancellation follows the caller.
+	mailboxCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := StoreOfflineMessage(mailboxCtx, h, target, senderPubkeyB64, encodedEnvelope); err != nil {
+		return err
+	}
+	logger.Info().Str("peerID", target.String()).Msg(">>> OFFLINE MAILBOX UPLOAD SUCCESSFUL")
 	return nil
 }
 

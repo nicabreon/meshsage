@@ -17,6 +17,24 @@ import (
 	"golang.org/x/crypto/hkdf"
 )
 
+const (
+	// Bound authenticated plaintext too: a small gzip ciphertext can otherwise
+	// expand to an arbitrarily large message after successful authentication.
+	MaxPlaintextSize  = 1024 * 1024
+	MaxCiphertextSize = MaxPlaintextSize + 64*1024
+)
+
+// ValidateX25519PublicKey rejects malformed and low-order public keys before
+// callers accept them as signed prekeys or ratchet headers.
+func ValidateX25519PublicKey(publicKey []byte) error {
+	var scalar [32]byte
+	scalar[0] = 1
+	if _, err := curve25519.X25519(scalar[:], publicKey); err != nil {
+		return fmt.Errorf("invalid X25519 public key: %w", err)
+	}
+	return nil
+}
+
 // GenerateEphemeralKeypair creates a new X25519 keypair for a session.
 func GenerateEphemeralKeypair() (privateKey []byte, publicKey []byte, err error) {
 	privateKey = make([]byte, 32)
@@ -58,6 +76,9 @@ func DeriveSharedSecret(privateKey []byte, peerPublicKey []byte) ([]byte, error)
 
 // EncryptMessage encrypts a plaintext string using AES-GCM and a 32-byte key.
 func EncryptMessage(key []byte, plaintext string) (string, error) {
+	if len(plaintext) > MaxPlaintextSize {
+		return "", fmt.Errorf("plaintext exceeds maximum size")
+	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return "", err
@@ -91,7 +112,10 @@ func EncryptMessage(key []byte, plaintext string) (string, error) {
 
 // DecryptMessage decrypts a base64 encoded string using AES-GCM and a 32-byte key.
 func DecryptMessage(key []byte, b64Ciphertext string) (string, error) {
-	ciphertext, err := base64.StdEncoding.DecodeString(b64Ciphertext)
+	if len(b64Ciphertext) > base64.StdEncoding.EncodedLen(MaxCiphertextSize) {
+		return "", fmt.Errorf("ciphertext exceeds maximum size")
+	}
+	ciphertext, err := base64.StdEncoding.Strict().DecodeString(b64Ciphertext)
 	if err != nil {
 		return "", fmt.Errorf("invalid base64: %w", err)
 	}
@@ -107,7 +131,7 @@ func DecryptMessage(key []byte, b64Ciphertext string) (string, error) {
 	}
 
 	nonceSize := aesGCM.NonceSize()
-	if len(ciphertext) < nonceSize {
+	if len(ciphertext) < nonceSize+aesGCM.Overhead() {
 		return "", errors.New("ciphertext too short")
 	}
 
@@ -118,19 +142,29 @@ func DecryptMessage(key []byte, b64Ciphertext string) (string, error) {
 		return "", err
 	}
 
+	// Older peers encrypted uncompressed text. Preserve that format only when
+	// the payload does not claim to be gzip; malformed gzip must fail closed.
+	if !bytes.HasPrefix(compressedPlaintext, []byte{0x1f, 0x8b}) {
+		if len(compressedPlaintext) > MaxPlaintextSize {
+			return "", fmt.Errorf("plaintext exceeds maximum size")
+		}
+		return string(compressedPlaintext), nil
+	}
+
 	// 2. Decompress using gzip
 	b := bytes.NewReader(compressedPlaintext)
 	gz, err := gzip.NewReader(b)
 	if err != nil {
-		// Fallback: If it fails to decompress, it might be an old uncompressed message.
-		return string(compressedPlaintext), nil
+		return "", fmt.Errorf("invalid compressed plaintext: %w", err)
 	}
 	defer gz.Close()
 
-	plaintext, err := io.ReadAll(gz)
+	plaintext, err := io.ReadAll(io.LimitReader(gz, MaxPlaintextSize+1))
 	if err != nil {
-		// Fallback for partial/corrupted gzip
-		return string(compressedPlaintext), nil
+		return "", fmt.Errorf("invalid compressed plaintext: %w", err)
+	}
+	if len(plaintext) > MaxPlaintextSize {
+		return "", fmt.Errorf("decompressed plaintext exceeds maximum size")
 	}
 
 	return string(plaintext), nil
@@ -144,6 +178,9 @@ func DeriveKeyFromPassword(password string) []byte {
 
 // HKDFExpand generates a key of desired length from a secret.
 func HKDFExpand(secret []byte, info string, length int) ([]byte, error) {
+	if length <= 0 || length > 255*sha256.Size {
+		return nil, fmt.Errorf("invalid HKDF output length")
+	}
 	hkdfReader := hkdf.New(sha256.New, secret, nil, []byte(info))
 	key := make([]byte, length)
 	if _, err := io.ReadFull(hkdfReader, key); err != nil {
@@ -155,6 +192,9 @@ func HKDFExpand(secret []byte, info string, length int) ([]byte, error) {
 // RatchetStep advances a chain key to produce a message key and a new chain key.
 // This is the core of the Symmetric-Key Ratchet in Double Ratchet.
 func RatchetStep(chainKey []byte) (messageKey []byte, nextChainKey []byte, err error) {
+	if len(chainKey) != 32 {
+		return nil, nil, fmt.Errorf("invalid ratchet chain key length")
+	}
 	// HKDF(ChainKey) -> [MessageKey (32 bytes), NextChainKey (32 bytes)]
 	res, err := HKDFExpand(chainKey, "p2p-core-ratchet-v1", 64)
 	if err != nil {
@@ -165,6 +205,9 @@ func RatchetStep(chainKey []byte) (messageKey []byte, nextChainKey []byte, err e
 
 // EncryptMessageRaw encrypts plaintext using AES-GCM and returns raw bytes
 func EncryptMessageRaw(key, plaintext []byte) ([]byte, error) {
+	if len(plaintext) > MaxPlaintextSize {
+		return nil, fmt.Errorf("plaintext exceeds maximum size")
+	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -185,6 +228,9 @@ func EncryptMessageRaw(key, plaintext []byte) ([]byte, error) {
 
 // DecryptMessageRaw decrypts raw ciphertext using AES-GCM
 func DecryptMessageRaw(key, ciphertext []byte) ([]byte, error) {
+	if len(ciphertext) > MaxCiphertextSize {
+		return nil, fmt.Errorf("ciphertext exceeds maximum size")
+	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -196,10 +242,17 @@ func DecryptMessageRaw(key, ciphertext []byte) ([]byte, error) {
 	}
 
 	nonceSize := gcm.NonceSize()
-	if len(ciphertext) < nonceSize {
+	if len(ciphertext) < nonceSize+gcm.Overhead() {
 		return nil, fmt.Errorf("ciphertext too short")
 	}
 
 	nonce, actualCiphertext := ciphertext[:nonceSize], ciphertext[nonceSize:]
-	return gcm.Open(nil, nonce, actualCiphertext, nil)
+	plaintext, err := gcm.Open(nil, nonce, actualCiphertext, nil)
+	if err != nil {
+		return nil, err
+	}
+	if len(plaintext) > MaxPlaintextSize {
+		return nil, fmt.Errorf("plaintext exceeds maximum size")
+	}
+	return plaintext, nil
 }

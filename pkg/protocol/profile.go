@@ -40,6 +40,17 @@ var ongoingDownloads sync.Map
 // keyed by "peerID:cid" to avoid re-triggering on every widget rebuild.
 var completedDownloads sync.Map
 
+// failedDownloads throttles repeated retries after transient failures while
+// allowing a later call to retry.
+var failedDownloads sync.Map
+
+const avatarDownloadRetryCooldown = 15 * time.Second
+
+const (
+	profileUpdateSendTimeout        = 15 * time.Second
+	profileUpdateMaxConcurrentSends = 8
+)
+
 // SetupProfileService configures the host to handle profile requests
 func SetupProfileService(h host.Host) {
 	h.SetStreamHandler(ProfileProtocolID, func(s network.Stream) {
@@ -54,6 +65,18 @@ func SetLocalProfileInfo(displayName, avatarCID, avatarKey string) {
 	localProfile.avatarCID = avatarCID
 	localProfile.avatarKey = avatarKey
 	localProfileMu.Unlock()
+}
+
+// RestoreLocalProfileInfo loads the current identity's saved profile into the
+// protocol runtime. A missing row deliberately clears in-memory values so a
+// node restart or identity switch cannot reuse another identity's avatar key.
+func RestoreLocalProfileInfo(peerID string) error {
+	displayName, avatarCID, avatarKey, _, err := corestore.GetPeerProfile(peerID)
+	if err != nil {
+		displayName, avatarCID, avatarKey = "", "", ""
+	}
+	SetLocalProfileInfo(displayName, avatarCID, avatarKey)
+	return err
 }
 
 // GetProfileCoordinate generates a DHT routing key for a given peer ID
@@ -123,16 +146,15 @@ func handleProfileStream(h host.Host, s network.Stream) {
 			}
 
 			// 4. Load existing cached profile to check timestamp (prevent old profile replay)
-			existingName, existingCID, existingKey, existingPath, err := corestore.GetPeerProfile(targetPeerID)
+			existingName, existingCID, existingKey, _, err := corestore.GetPeerProfile(targetPeerID)
 			if err == nil && existingCID != "" {
 				// We don't save timestamps, but we can verify if the new payload updates the record
 				// In this desentralisasi model, we insert or replace. To be safe, we allow updating.
 				_ = existingName
-				_ = existingPath
 			}
 
 			// 5. Store in local profile registry cache (avatar_key is empty/hidden on public DHT publishes!)
-			err = corestore.SavePeerProfile(targetPeerID, displayName, avatarCID, existingKey, existingPath)
+			err = corestore.SavePeerProfile(targetPeerID, displayName, avatarCID, existingKey, "")
 			if err != nil {
 				logger.Error().Err(err).Msg("PROFILE SERVICE: Failed to save profile to database")
 				s.Write([]byte("ERROR_DB\n"))
@@ -271,7 +293,7 @@ func PublishProfile(ctx context.Context, h host.Host, displayName, avatarCID str
 			dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			defer cancel()
 
-			s, err := h.NewStream(dialCtx, peerID, ProfileProtocolID)
+			s, err := openMeshsageStream(dialCtx, h, peerID, ProfileProtocolID)
 			if err != nil {
 				return
 			}
@@ -307,10 +329,23 @@ func PublishProfile(ctx context.Context, h host.Host, displayName, avatarCID str
 
 // ResolveProfile queries local cache, direct connection, or DHT storage nodes to get a peer's profile metadata
 func ResolveProfile(ctx context.Context, h host.Host, targetPeerID string) (displayName, avatarCID string, err error) {
+	return resolveProfile(ctx, h, targetPeerID, false)
+}
+
+// ResolveProfileFresh queries the network even when a cached display name
+// exists. It is intended for explicit recovery actions where cached metadata
+// may be incomplete, such as a missing avatar CID.
+func ResolveProfileFresh(ctx context.Context, h host.Host, targetPeerID string) (displayName, avatarCID string, err error) {
+	return resolveProfile(ctx, h, targetPeerID, true)
+}
+
+func resolveProfile(ctx context.Context, h host.Host, targetPeerID string, forceNetwork bool) (displayName, avatarCID string, err error) {
 	// 1. Check local DB first
-	displayName, avatarCID, _, _, err = corestore.GetPeerProfile(targetPeerID)
-	if err == nil && displayName != "" {
-		return displayName, avatarCID, nil
+	if !forceNetwork {
+		displayName, avatarCID, _, _, err = corestore.GetPeerProfile(targetPeerID)
+		if err == nil && displayName != "" {
+			return displayName, avatarCID, nil
+		}
 	}
 
 	// 2. Query closest peers in DHT
@@ -320,6 +355,22 @@ func ResolveProfile(ctx context.Context, h host.Host, targetPeerID string) (disp
 	cancel()
 	if err != nil || len(closestPeers) == 0 {
 		closestPeers = h.Network().Peers()
+	}
+
+	// A DHT lookup normally returns storage peers, which can only serve cached
+	// unsigned records. Query the profile owner directly as well: only the owner
+	// can produce a fresh signature for this profile protocol.
+	if targetPeer, decodeErr := peer.Decode(targetPeerID); decodeErr == nil && targetPeer != h.ID() {
+		found := false
+		for _, candidate := range closestPeers {
+			if candidate == targetPeer {
+				found = true
+				break
+			}
+		}
+		if !found {
+			closestPeers = append(closestPeers, targetPeer)
+		}
 	}
 
 	resChan := make(chan struct {
@@ -342,7 +393,7 @@ func ResolveProfile(ctx context.Context, h host.Host, targetPeerID string) (disp
 			dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			defer cancel()
 
-			s, err := h.NewStream(dialCtx, peerID, ProfileProtocolID)
+			s, err := openMeshsageStream(dialCtx, h, peerID, ProfileProtocolID)
 			if err != nil {
 				return
 			}
@@ -363,51 +414,16 @@ func ResolveProfile(ctx context.Context, h host.Host, targetPeerID string) (disp
 			}
 
 			resp = strings.TrimSpace(resp)
-			if strings.HasPrefix(resp, "FOUND ") {
-				// FOUND <peer_id> <display_name> <avatar_cid> <timestamp> <sig_b64>
-				parts := strings.SplitN(resp, " ", 6)
-				if len(parts) == 6 {
-					name := parts[2]
-					cid := parts[3]
-					ts := parts[4]
-					sig := parts[5]
-
-					// Verify signature
-					targetPeer, err := peer.Decode(targetPeerID)
-					if err == nil {
-						pubKey, err := targetPeer.ExtractPublicKey()
-						if err == nil && pubKey != nil {
-							dataToVerify := []byte(targetPeerID + name + cid + ts)
-							sigBytes, _ := base64.StdEncoding.DecodeString(sig)
-							valid, err := pubKey.Verify(dataToVerify, sigBytes)
-							if err == nil && valid {
-								// Cache locally
-								_ = corestore.SavePeerProfile(targetPeerID, name, cid, "", "")
-								select {
-								case resChan <- struct {
-									name string
-									cid  string
-								}{name: name, cid: cid}:
-								default:
-								}
-							}
-						}
-					}
-				}
-			} else if strings.HasPrefix(resp, "FOUND_UNVERIFIED ") {
-				// FOUND_UNVERIFIED <peer_id> <display_name> <avatar_cid>
-				parts := strings.SplitN(resp, " ", 4)
-				if len(parts) == 4 {
-					name := parts[2]
-					cid := parts[3]
-					_ = corestore.SavePeerProfile(targetPeerID, name, cid, "", "")
-					select {
-					case resChan <- struct {
-						name string
-						cid  string
-					}{name: name, cid: cid}:
-					default:
-					}
+			if name, cid, verified := cacheVerifiedProfileResponse(targetPeerID, resp); verified {
+				// Only an owner-signed record may update local metadata. Relays
+				// return FOUND_UNVERIFIED for cache entries; ignoring those protects
+				// both existing metadata and forced refreshes from relay poisoning.
+				select {
+				case resChan <- struct {
+					name string
+					cid  string
+				}{name: name, cid: cid}:
+				default:
 				}
 			}
 		}(p)
@@ -432,78 +448,173 @@ func ResolveProfile(ctx context.Context, h host.Host, targetPeerID string) (disp
 	return "", "", fmt.Errorf("profile not found in network")
 }
 
-// HasAttemptedAvatarDownload returns true if a download for this peerID+CID pair
-// has already been attempted (or completed) in this session.
-// Callers can use this to avoid redundant log lines and TriggerAvatarDownload calls.
-func HasAttemptedAvatarDownload(peerID, avatarCID string) bool {
-	dedupeKey := peerID + ":" + avatarCID
-	_, done := completedDownloads.Load(dedupeKey)
-	return done
+// verifySignedProfileResponse accepts only a response signed by the public key
+// embedded in the queried peer ID, and requires the response to name that same
+// peer. Relays may return FOUND_UNVERIFIED, but those records are not suitable
+// for updating client metadata.
+func verifySignedProfileResponse(targetPeerID, response string) (name, avatarCID string, ok bool) {
+	if !strings.HasPrefix(response, "FOUND ") {
+		return "", "", false
+	}
+	remainder := strings.TrimPrefix(response, "FOUND ")
+	peerSeparator := strings.IndexByte(remainder, ' ')
+	if peerSeparator <= 0 {
+		return "", "", false
+	}
+	responsePeerString := remainder[:peerSeparator]
+	fields := remainder[peerSeparator+1:]
+	signatureSeparator := strings.LastIndexByte(fields, ' ')
+	if signatureSeparator <= 0 || signatureSeparator == len(fields)-1 {
+		return "", "", false
+	}
+	timestampSeparator := strings.LastIndexByte(fields[:signatureSeparator], ' ')
+	if timestampSeparator <= 0 {
+		return "", "", false
+	}
+	cidSeparator := strings.LastIndexByte(fields[:timestampSeparator], ' ')
+	if cidSeparator <= 0 {
+		return "", "", false
+	}
+	name = fields[:cidSeparator]
+	avatarCID = fields[cidSeparator+1 : timestampSeparator]
+	timestamp := fields[timestampSeparator+1 : signatureSeparator]
+	signature := fields[signatureSeparator+1:]
+	if name == "" || timestamp == "" || signature == "" {
+		return "", "", false
+	}
+	targetPeer, err := peer.Decode(targetPeerID)
+	if err != nil {
+		return "", "", false
+	}
+	responsePeer, err := peer.Decode(responsePeerString)
+	if err != nil || responsePeer != targetPeer {
+		return "", "", false
+	}
+	pubKey, err := targetPeer.ExtractPublicKey()
+	if err != nil || pubKey == nil {
+		return "", "", false
+	}
+	sigBytes, err := base64.StdEncoding.DecodeString(signature)
+	if err != nil {
+		return "", "", false
+	}
+	dataToVerify := []byte(responsePeerString + name + avatarCID + timestamp)
+	valid, err := pubKey.Verify(dataToVerify, sigBytes)
+	if err != nil || !valid {
+		return "", "", false
+	}
+	return name, avatarCID, true
 }
 
-// ClearAvatarDownloadAttempt removes the dedup entry for a peerID so that
-// a subsequent TriggerAvatarDownload call is allowed to retry.
-// Used for user-triggered manual refresh to bypass the permanent dedup guard.
-func ClearAvatarDownloadAttempt(peerID string) {
-	// Remove all keys prefixed with peerID — handles CID changes across sessions.
-	completedDownloads.Range(func(k, _ any) bool {
-		if key, ok := k.(string); ok {
-			if len(key) > len(peerID) && key[:len(peerID)] == peerID {
-				completedDownloads.Delete(key)
+func cacheVerifiedProfileResponse(targetPeerID, response string) (name, avatarCID string, ok bool) {
+	name, avatarCID, ok = verifySignedProfileResponse(targetPeerID, response)
+	if !ok {
+		return "", "", false
+	}
+	if err := corestore.SavePeerProfile(targetPeerID, name, avatarCID, "", ""); err != nil {
+		logger.Warn().Err(err).Str("peerID", targetPeerID).Msg("PROFILE: Failed to cache verified profile")
+		return "", "", false
+	}
+	return name, avatarCID, true
+}
+
+// HasAttemptedAvatarDownload reports a successful download or an in-flight
+// download for this peerID+CID pair.
+func HasAttemptedAvatarDownload(peerID, avatarCID string) bool {
+	dedupeKey := peerID + ":" + avatarCID
+	if current, ok := ongoingDownloads.Load(peerID); ok {
+		return current == avatarCID
+	}
+	if _, done := completedDownloads.Load(dedupeKey); done {
+		_, currentCID, currentKey, localPath, err := corestore.GetPeerProfile(peerID)
+		if err == nil && currentCID == avatarCID && localPath == avatarFilePath(peerID, currentCID, currentKey) {
+			if info, statErr := os.Stat(localPath); statErr == nil && !info.IsDir() {
+				return true
 			}
+		}
+		completedDownloads.Delete(dedupeKey)
+	}
+	return false
+}
+
+// ClearAvatarDownloadAttempt clears completed and cooldown state for a peer.
+// It leaves any active download guard intact to prevent parallel downloads.
+func ClearAvatarDownloadAttempt(peerID string) {
+	clearAvatarDownloadState(&completedDownloads, peerID)
+	clearAvatarDownloadState(&failedDownloads, peerID)
+}
+
+func clearAvatarDownloadState(state *sync.Map, peerID string) {
+	prefix := peerID + ":"
+	state.Range(func(k, _ any) bool {
+		if key, ok := k.(string); ok && strings.HasPrefix(key, prefix) {
+			state.Delete(key)
 		}
 		return true
 	})
-	// Also clear any ongoing download guard so it can be re-tried immediately.
-	ongoingDownloads.Delete(peerID)
 }
 
 // TriggerAvatarDownload downloads a peer's avatar image asynchronously in Go,
 // saves it to a local path under the profiles directory, and updates profile_store.
-// Uses two-level deduplication:
-//  1. ongoingDownloads: prevents concurrent parallel downloads for the same peer
-//  2. completedDownloads: permanently prevents re-downloading an already-fetched CID
+// Successful downloads are deduplicated while their saved files exist. Failed
+// downloads can retry after a short cooldown, with one active download per peer.
 func TriggerAvatarDownload(peerID, avatarCID, avatarKey string) {
+	triggerAvatarDownload(peerID, avatarCID, avatarKey, corestore.DownloadFile)
+}
+
+func avatarFilePath(peerID, avatarCID, avatarKey string) string {
+	fileID := sha256.Sum256([]byte(peerID + ":" + avatarCID + ":" + avatarKey))
+	return filepath.Join(corestore.DataDir, "profiles", fmt.Sprintf("avatar-%x.jpg", fileID[:]))
+}
+
+func triggerAvatarDownload(peerID, avatarCID, avatarKey string, download func(context.Context, string, string) ([]byte, string, error)) {
 	if avatarCID == "" || avatarKey == "" {
 		return
 	}
 
-	// Check if this exact CID was already downloaded successfully — skip permanently
 	dedupeKey := peerID + ":" + avatarCID
+	name, currentCID, currentKey, localPath, profileErr := corestore.GetPeerProfile(peerID)
+	expectedPath := avatarFilePath(peerID, avatarCID, avatarKey)
+	if profileErr == nil && name != "" && currentCID == avatarCID && currentKey == avatarKey && localPath == expectedPath {
+		if info, statErr := os.Stat(localPath); statErr == nil && !info.IsDir() {
+			completedDownloads.Store(dedupeKey, true)
+			return
+		}
+	}
 	if _, done := completedDownloads.Load(dedupeKey); done {
-		return
+		completedDownloads.Delete(dedupeKey)
+	}
+	if failedAt, failed := failedDownloads.Load(dedupeKey); failed {
+		if at, ok := failedAt.(time.Time); ok && time.Since(at) < avatarDownloadRetryCooldown {
+			return
+		}
+		failedDownloads.Delete(dedupeKey)
 	}
 
 	// Prevent concurrent downloads for the same peer
-	if _, loaded := ongoingDownloads.LoadOrStore(peerID, true); loaded {
+	if _, loaded := ongoingDownloads.LoadOrStore(peerID, avatarCID); loaded {
 		return
 	}
 
-	// Mark as "in-progress" immediately so HasAttemptedAvatarDownload returns true
-	// for all subsequent GetPeerProfile calls while the download is in-flight.
-	// The goroutine will overwrite this with the final result (success/failure).
-	completedDownloads.Store(dedupeKey, true)
-
 	go func() {
 		defer ongoingDownloads.Delete(peerID)
+		fail := func() { failedDownloads.Store(dedupeKey, time.Now()) }
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
 		logger.Info().Str("peerID", peerID).Str("cid", avatarCID).Msg("PROFILE: Starting background download of peer avatar")
 
 		// 1. Download file bytes using corestore.DownloadFile
-		data, _, err := corestore.DownloadFile(ctx, avatarCID, avatarKey)
+		data, _, err := download(ctx, avatarCID, avatarKey)
 		if err != nil {
 			logger.Warn().Err(err).Str("peerID", peerID).Msg("PROFILE: Failed to download avatar image")
-			// Mark as "attempted" to avoid hammering a failing download on every frame.
-			// Will be retried on next app restart if still missing.
-			completedDownloads.Store(dedupeKey, true)
+			fail()
 			return
 		}
 
 		if len(data) == 0 {
 			logger.Warn().Str("peerID", peerID).Msg("PROFILE: Avatar download returned empty bytes")
-			completedDownloads.Store(dedupeKey, true)
+			fail()
 			return
 		}
 
@@ -512,30 +623,49 @@ func TriggerAvatarDownload(peerID, avatarCID, avatarKey string) {
 		err = os.MkdirAll(profilesDir, 0755)
 		if err != nil {
 			logger.Warn().Err(err).Str("peerID", peerID).Msg("PROFILE: Failed to create profiles folder")
+			fail()
 			return
 		}
 
-		savePath := filepath.Join(profilesDir, peerID+".jpg")
-		err = os.WriteFile(savePath, data, 0644)
+		savePath := avatarFilePath(peerID, avatarCID, avatarKey)
+		tmp, err := os.CreateTemp(profilesDir, ".avatar-*.tmp")
 		if err != nil {
-			logger.Warn().Err(err).Str("peerID", peerID).Msg("PROFILE: Failed to save avatar file locally")
+			logger.Warn().Err(err).Str("peerID", peerID).Msg("PROFILE: Failed to create temporary avatar file")
+			fail()
+			return
+		}
+		tmpPath := tmp.Name()
+		writeErr := func() error {
+			defer tmp.Close()
+			if _, err := tmp.Write(data); err != nil {
+				return err
+			}
+			return tmp.Sync()
+		}()
+		if writeErr == nil {
+			writeErr = os.Rename(tmpPath, savePath)
+		}
+		if writeErr != nil {
+			_ = os.Remove(tmpPath)
+			logger.Warn().Err(writeErr).Str("peerID", peerID).Msg("PROFILE: Failed to save avatar file locally")
+			fail()
 			return
 		}
 
-		// 3. Update the SQLite database profile_store cache with the local path
-		name, _, _, _, err := corestore.GetPeerProfile(peerID)
-		if err != nil || name == "" {
-			name = peerID // fallback displayName
-		}
-
-		err = corestore.SavePeerProfile(peerID, name, avatarCID, avatarKey, savePath)
+		updated, err := corestore.UpdatePeerProfileAvatarPath(peerID, avatarCID, avatarKey, savePath)
 		if err != nil {
 			logger.Warn().Err(err).Str("peerID", peerID).Msg("PROFILE: Failed to save profile local_path in DB")
+			_ = os.Remove(savePath)
+			fail()
+			return
+		}
+		if !updated {
+			_ = os.Remove(savePath)
 			return
 		}
 
-		// Mark as permanently completed so we never re-download this CID
 		completedDownloads.Store(dedupeKey, true)
+		failedDownloads.Delete(dedupeKey)
 
 		logger.Info().Str("peerID", peerID).Str("path", savePath).Msg("PROFILE: Successfully downloaded and saved peer avatar locally")
 		if ProfileUpdateCallback != nil {
@@ -544,13 +674,14 @@ func TriggerAvatarDownload(peerID, avatarCID, avatarKey string) {
 	}()
 }
 
-// SendProfileKeyShare sends our profile decryption key to a peer via E2EE chat.
+// SendProfileKeyShare sends our current profile metadata and decryption key to
+// a peer via E2EE chat. This lets an authenticated refresh recover a missed
+// profile update as well as a missing key. The legacy key-share receive type
+// remains supported for older peers.
 func SendProfileKeyShare(ctx context.Context, h host.Host, targetID peer.ID) error {
-	localProfileMu.RLock()
-	key := localProfile.avatarKey
-	localProfileMu.RUnlock()
+	profile := snapshotLocalProfile()
 
-	if key == "" {
+	if profile.avatarKey == "" {
 		return nil // No key to share
 	}
 
@@ -560,15 +691,53 @@ func SendProfileKeyShare(ctx context.Context, h host.Host, targetID peer.ID) err
 	}
 
 	shareID := fmt.Sprintf("pks-%x", sha256.Sum256([]byte(targetID.String()+time.Now().String())))[:12]
-	shareEnv := MessageEnvelope{
-		ID:        shareID,
-		Type:      MsgTypeProfileKeyShare,
-		Content:   key,
-		Timestamp: time.Now().UnixNano(),
+	shareEnv, err := newProfileUpdateEnvelope(shareID, time.Now().UnixNano(), profile.displayName, profile.avatarCID, profile.avatarKey)
+	if err != nil {
+		return fmt.Errorf("failed to encode profile refresh response: %w", err)
 	}
 
-	logger.Info().Str("target", targetID.String()).Msg("PROFILE: Sending E2EE profile key share message")
+	logger.Info().Str("target", targetID.String()).Msg("PROFILE: Sending E2EE profile refresh response")
 	return sendSecureEnvelope(ctx, h, privKey, targetID, shareEnv)
+}
+
+type profileUpdatePayload struct {
+	DisplayName string `json:"display_name"`
+	AvatarCID   string `json:"avatar_cid"`
+	AvatarKey   string `json:"avatar_key"`
+}
+
+type localProfileSnapshot struct {
+	displayName string
+	avatarCID   string
+	avatarKey   string
+}
+
+func snapshotLocalProfile() localProfileSnapshot {
+	localProfileMu.RLock()
+	snapshot := localProfileSnapshot{
+		displayName: localProfile.displayName,
+		avatarCID:   localProfile.avatarCID,
+		avatarKey:   localProfile.avatarKey,
+	}
+	localProfileMu.RUnlock()
+	return snapshot
+}
+
+func newProfileUpdateEnvelope(id string, timestamp int64, displayName, avatarCID, avatarKey string) (MessageEnvelope, error) {
+	payloadBytes, err := json.Marshal(profileUpdatePayload{
+		DisplayName: displayName,
+		AvatarCID:   avatarCID,
+		AvatarKey:   avatarKey,
+	})
+	if err != nil {
+		return MessageEnvelope{}, err
+	}
+	return MessageEnvelope{
+		ID:        id,
+		Type:      MsgTypeProfileUpdate,
+		Content:   string(payloadBytes),
+		Timestamp: timestamp,
+	}, nil
 }
 
 // BroadcastProfileUpdate sends our updated profile metadata to a list of target peers via E2EE.
@@ -578,20 +747,7 @@ func BroadcastProfileUpdate(ctx context.Context, h host.Host, targets []string, 
 		return
 	}
 
-	payload := struct {
-		DisplayName string `json:"display_name"`
-		AvatarCID   string `json:"avatar_cid"`
-		AvatarKey   string `json:"avatar_key"`
-	}{
-		DisplayName: displayName,
-		AvatarCID:   avatarCID,
-		AvatarKey:   avatarKey,
-	}
-	payloadBytes, err := json.Marshal(payload)
-	if err != nil {
-		return
-	}
-
+	updates := make([]profileUpdateTarget, 0, len(targets))
 	for _, targetStr := range targets {
 		targetID, err := peer.Decode(targetStr)
 		if err != nil {
@@ -599,16 +755,61 @@ func BroadcastProfileUpdate(ctx context.Context, h host.Host, targets []string, 
 		}
 
 		updateID := fmt.Sprintf("pku-%x", sha256.Sum256([]byte(targetStr+time.Now().String())))[:12]
-		updateEnv := MessageEnvelope{
-			ID:        updateID,
-			Type:      MsgTypeProfileUpdate,
-			Content:   string(payloadBytes),
-			Timestamp: time.Now().UnixNano(),
+		updateEnv, err := newProfileUpdateEnvelope(updateID, time.Now().UnixNano(), displayName, avatarCID, avatarKey)
+		if err != nil {
+			continue
 		}
 
-		logger.Info().Str("target", targetStr).Msg("PROFILE: Sending E2EE profile update broadcast")
-		go func(pid peer.ID, env MessageEnvelope) {
-			_ = sendSecureEnvelope(ctx, h, privKey, pid, env)
-		}(targetID, updateEnv)
+		updates = append(updates, profileUpdateTarget{peerID: targetID, envelope: updateEnv})
 	}
+
+	// The caller commonly cancels its bounded context as soon as this function
+	// returns. Keep this call synchronous so every send completes (or reaches
+	// the deadline) before that cancellation can race the secure send.
+	sendCtx, cancel := context.WithTimeout(ctx, profileUpdateSendTimeout)
+	defer cancel()
+	broadcastProfileUpdates(sendCtx, updates, func(sendCtx context.Context, targetID peer.ID, env MessageEnvelope) error {
+		logger.Info().Str("target", targetID.String()).Msg("PROFILE: Sending E2EE profile update broadcast")
+		return sendSecureEnvelope(sendCtx, h, privKey, targetID, env)
+	})
+}
+
+type profileUpdateTarget struct {
+	peerID   peer.ID
+	envelope MessageEnvelope
+}
+
+// broadcastProfileUpdates sends profile updates with bounded parallelism and
+// waits for all started sends before returning. Keeping the sender injectable
+// makes the context lifetime and completion contract testable without a live
+// libp2p session.
+func broadcastProfileUpdates(ctx context.Context, updates []profileUpdateTarget, send func(context.Context, peer.ID, MessageEnvelope) error) {
+	if len(updates) == 0 || send == nil {
+		return
+	}
+	workerCount := min(len(updates), profileUpdateMaxConcurrentSends)
+	jobs := make(chan profileUpdateTarget)
+	var workers sync.WaitGroup
+	workers.Add(workerCount)
+	for range workerCount {
+		go func() {
+			defer workers.Done()
+			for update := range jobs {
+				if err := send(ctx, update.peerID, update.envelope); err != nil {
+					logger.Warn().Err(err).Str("target", update.peerID.String()).Msg("PROFILE: Failed to send profile update")
+				}
+			}
+		}()
+	}
+
+dispatch:
+	for _, update := range updates {
+		select {
+		case jobs <- update:
+		case <-ctx.Done():
+			break dispatch
+		}
+	}
+	close(jobs)
+	workers.Wait()
 }

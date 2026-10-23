@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -131,7 +130,7 @@ func ProcessCommand(ctx context.Context, h host.Host, priv crypto.PrivKey, msgSt
 			// Sign Metadata
 			privKey := h.Peerstore().PrivKey(h.ID())
 			createdAt := time.Now().Unix()
-			dataToSign := []byte(groupID + alias + h.ID().String() + fmt.Sprintf("%d", createdAt))
+			dataToSign := GroupMetadataSigningData(groupID, alias, h.ID().String(), gtype, createdAt)
 			sigBytes, err := privKey.Sign(dataToSign)
 			if err != nil {
 				logger.Displayf("[Error] Failed to sign metadata: %v\n", err)
@@ -150,28 +149,13 @@ func ProcessCommand(ctx context.Context, h host.Host, priv crypto.PrivKey, msgSt
 			errJoin := JoinGroupProper(ctx, h, privKey, groupID, alias, h.ID().String(), gtype, sigB64, createdAt, members)
 			if errJoin == nil {
 				// Send Invitations to members (GINVITE)
-				localKey, _ := corestore.GetGroupLocalKey(groupID)
-				invitePayload := struct {
-					Meta    corestore.GroupMetadata `json:"meta"`
-					Members []string                `json:"members"`
-					GKey    string                  `json:"gkey"`
-				}{
-					Meta: corestore.GroupMetadata{
-						GroupID:    groupID,
-						GroupAlias: alias,
-						CreatorID:  h.ID().String(),
-						GroupType:  gtype,
-						CreatedAt:  createdAt,
-						Signature:  sigB64,
-					},
-					Members: members,
-					GKey:    base64.StdEncoding.EncodeToString(localKey),
-				}
-				inviteBytes, _ := json.Marshal(invitePayload)
-				inviteMsg := "GINVITE:" + string(inviteBytes)
-
 				for _, m := range members {
 					if m != h.ID().String() {
+						inviteMsg, err := BuildGroupInvitation(h, groupID, m)
+						if err != nil {
+							logger.Displayf("[Error] Failed to prepare group invitation: %v\n", err)
+							return
+						}
 						targetID, errDec := peer.Decode(m)
 						if errDec == nil {
 							go func(t peer.ID) {
@@ -214,23 +198,10 @@ func ProcessCommand(ctx context.Context, h host.Host, priv crypto.PrivKey, msgSt
 			// Join locally
 			errJoin := JoinGroupProper(ctx, h, privKey, meta.GroupID, meta.GroupAlias, meta.CreatorID, meta.GroupType, meta.Signature, meta.CreatedAt, []string{})
 			if errJoin == nil {
-				// Broadcast GCMD:JOIN to the group so online members share GKEYs with us
-				payload := fmt.Sprintf("GCMD:JOIN:%s", h.ID().String())
-				dataToSign := []byte(payload + h.ID().String())
-				sigBytes, _ := privKey.Sign(dataToSign)
-				sigB64 := base64.StdEncoding.EncodeToString(sigBytes)
-
-				gMsg := GroupMessage{
-					SenderID:  h.ID().String(),
-					Payload:   payload,
-					Signature: sigB64,
+				if err := SendGroupControlMessage(ctx, h, meta.GroupID, "JOIN", h.ID().String()); err != nil {
+					logger.Displayf("[Error] Failed to announce group join: %v\n", err)
 				}
-				msgBytes, _ := json.Marshal(gMsg)
 
-				session, exists := activeGroups[meta.GroupID]
-				if exists {
-					_ = session.Topic.Publish(ctx, msgBytes)
-				}
 			} else {
 				logger.Displayf("[Error] Failed to join group: %v\n", errJoin)
 			}
@@ -273,31 +244,18 @@ func ProcessCommand(ctx context.Context, h host.Host, priv crypto.PrivKey, msgSt
 				}
 			}
 
-			// Save member locally
-			_ = corestore.AddGroupMemberV2(meta.GroupID, member, "MEMBER")
+			if err := SendGroupControlMessage(ctx, h, meta.GroupID, "ADD", member); err != nil {
+				logger.Displayf("[Error] Failed to add member: %v\n", err)
+				return
+			}
 
 			// Send GINVITE to new member
 			privKey := h.Peerstore().PrivKey(h.ID())
-			localKey, _ := corestore.GetGroupLocalKey(meta.GroupID)
-			existingMembers, _ := corestore.GetGroupMembersV2(meta.GroupID)
-			var memberIDs []string
-			for _, m := range existingMembers {
-				memberIDs = append(memberIDs, m.PeerID)
+			inviteMsg, err := BuildGroupInvitation(h, meta.GroupID, member)
+			if err != nil {
+				logger.Displayf("[Error] Failed to prepare group invitation: %v\n", err)
+				return
 			}
-			// Ensure the new member is also included
-			memberIDs = append(memberIDs, member)
-
-			invitePayload := struct {
-				Meta    corestore.GroupMetadata `json:"meta"`
-				Members []string                `json:"members"`
-				GKey    string                  `json:"gkey"`
-			}{
-				Meta:    meta,
-				Members: memberIDs,
-				GKey:    base64.StdEncoding.EncodeToString(localKey),
-			}
-			inviteBytes, _ := json.Marshal(invitePayload)
-			inviteMsg := "GINVITE:" + string(inviteBytes)
 
 			targetID, errDec := peer.Decode(member)
 			if errDec == nil {
@@ -306,23 +264,6 @@ func ProcessCommand(ctx context.Context, h host.Host, priv crypto.PrivKey, msgSt
 				}(targetID)
 			}
 
-			// Broadcast GCMD:ADD to existing members
-			payload := fmt.Sprintf("GCMD:ADD:%s", member)
-			dataToSign := []byte(payload + h.ID().String())
-			sigBytes, _ := privKey.Sign(dataToSign)
-			sigB64 := base64.StdEncoding.EncodeToString(sigBytes)
-
-			gMsg := GroupMessage{
-				SenderID:  h.ID().String(),
-				Payload:   payload,
-				Signature: sigB64,
-			}
-			msgBytes, _ := json.Marshal(gMsg)
-
-			session, exists := activeGroups[meta.GroupID]
-			if exists {
-				_ = session.Topic.Publish(ctx, msgBytes)
-			}
 			logger.Displayf("[Group] Added member %s successfully.\n", parts[2])
 		} else {
 			logger.Displayf("[Error] Use: /group-add <group_alias> <member>\n")
@@ -359,27 +300,11 @@ func ProcessCommand(ctx context.Context, h host.Host, priv crypto.PrivKey, msgSt
 				}
 			}
 
-			// Broadcast GCMD:REMOVE
-			payload := fmt.Sprintf("GCMD:REMOVE:%s", member)
-			privKey := h.Peerstore().PrivKey(h.ID())
-			dataToSign := []byte(payload + h.ID().String())
-			sigBytes, _ := privKey.Sign(dataToSign)
-			sigB64 := base64.StdEncoding.EncodeToString(sigBytes)
-
-			gMsg := GroupMessage{
-				SenderID:  h.ID().String(),
-				Payload:   payload,
-				Signature: sigB64,
-			}
-			msgBytes, _ := json.Marshal(gMsg)
-
-			session, exists := activeGroups[meta.GroupID]
-			if exists {
-				_ = session.Topic.Publish(ctx, msgBytes)
+			if err := SendGroupControlMessage(ctx, h, meta.GroupID, "REMOVE", member); err != nil {
+				logger.Displayf("[Error] Failed to apply group command: %v\n", err)
+				return
 			}
 
-			// Process locally
-			ProcessGroupControlMessage(ctx, h, meta.GroupID, gMsg)
 		} else {
 			logger.Displayf("[Error] Use: /group-remove <group_alias> <member>\n")
 		}
@@ -404,33 +329,11 @@ func ProcessCommand(ctx context.Context, h host.Host, priv crypto.PrivKey, msgSt
 				return
 			}
 
-			// Broadcast GCMD:EXIT
-			payload := fmt.Sprintf("GCMD:EXIT:%s", h.ID().String())
-			privKey := h.Peerstore().PrivKey(h.ID())
-			dataToSign := []byte(payload + h.ID().String())
-			sigBytes, _ := privKey.Sign(dataToSign)
-			sigB64 := base64.StdEncoding.EncodeToString(sigBytes)
-
-			gMsg := GroupMessage{
-				SenderID:  h.ID().String(),
-				Payload:   payload,
-				Signature: sigB64,
+			if err := SendGroupControlMessage(ctx, h, meta.GroupID, "EXIT", h.ID().String()); err != nil {
+				logger.Displayf("[Error] Failed to apply group command: %v\n", err)
+				return
 			}
-			msgBytes, _ := json.Marshal(gMsg)
 
-			session, exists := activeGroups[meta.GroupID]
-			if exists {
-				_ = session.Topic.Publish(ctx, msgBytes)
-
-				// Exit locally
-				session.Sub.Cancel()
-				session.Topic.Close()
-				groupsMutex.Lock()
-				delete(activeGroups, meta.GroupID)
-				groupsMutex.Unlock()
-			}
-			_ = corestore.DeleteGroupMetadata(meta.GroupID)
-			logger.Displayf("[Group] You left group %s successfully.\n", meta.GroupAlias)
 		}
 		return
 	}
@@ -453,27 +356,11 @@ func ProcessCommand(ctx context.Context, h host.Host, priv crypto.PrivKey, msgSt
 				return
 			}
 
-			// Broadcast GCMD:DISBAND
-			payload := "GCMD:DISBAND:"
-			privKey := h.Peerstore().PrivKey(h.ID())
-			dataToSign := []byte(payload + h.ID().String())
-			sigBytes, _ := privKey.Sign(dataToSign)
-			sigB64 := base64.StdEncoding.EncodeToString(sigBytes)
-
-			gMsg := GroupMessage{
-				SenderID:  h.ID().String(),
-				Payload:   payload,
-				Signature: sigB64,
-			}
-			msgBytes, _ := json.Marshal(gMsg)
-
-			session, exists := activeGroups[meta.GroupID]
-			if exists {
-				_ = session.Topic.Publish(ctx, msgBytes)
+			if err := SendGroupControlMessage(ctx, h, meta.GroupID, "DISBAND", ""); err != nil {
+				logger.Displayf("[Error] Failed to apply group command: %v\n", err)
+				return
 			}
 
-			// Disband locally
-			ProcessGroupControlMessage(ctx, h, meta.GroupID, gMsg)
 		}
 		return
 	}

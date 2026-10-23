@@ -6,10 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"math/rand/v2"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +22,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	libprotocol "github.com/libp2p/go-libp2p/core/protocol"
 
 	"github.com/nicabreon/meshsage/pkg/logger"
 	corenet "github.com/nicabreon/meshsage/pkg/network"
@@ -27,9 +31,15 @@ import (
 
 // Protocol IDs
 const (
-	BlockSyncQueryProtocolID       = "/meshsage/block-sync-query/1.0.0"
-	BlockHeaderSyncQueryProtocolID = "/meshsage/block-header-query/1.0.0"
-	BlockSyncTopic                 = "/meshsage/block-sync/1.0.0"
+	BlockSyncQueryProtocolID       = "/meshsage/block-sync-query/2.0.0"
+	BlockHeaderSyncQueryProtocolID = "/meshsage/block-header-query/2.0.0"
+	BlockSyncTopic                 = "/meshsage/block-sync/2.0.0"
+	maxHeaderSyncBatch             = int64(128)
+	maxHeaderSyncRequest           = int64(1000) // bounded legacy request size
+	maxHeaderSyncWork              = int64(4096)
+	maxBlockSyncBatch              = int64(1000)
+	maxHeaderLineBytes             = 16 * 1024
+	maxBlockLineBytes              = 1024 * 1024
 )
 
 // Transaction types
@@ -56,6 +66,7 @@ type BlockHeader struct {
 	PrevBlockHash      string `json:"prev_block_hash"`
 	Timestamp          int64  `json:"timestamp"`
 	ValidatorPeerID    string `json:"validator_peer_id"`
+	TransactionsHash   string `json:"transactions_hash"`
 	ValidatorSignature string `json:"validator_signature"`
 }
 
@@ -80,6 +91,10 @@ var (
 	syncCtx            context.Context
 	syncCancel         context.CancelFunc
 	blockProducerClose chan struct{}
+	headerSyncGate     = make(chan struct{}, 1)
+
+	// Confirmed ledger ownership is separate from optimistic/network alias caches.
+	confirmedAliasStore = make(map[string]AliasRecord) // guarded by aliasMutex
 
 	// Mempool
 	mempoolMutex sync.Mutex
@@ -152,6 +167,20 @@ func CalculateTxID(tx *Transaction) string {
 
 // VerifyTransaction validates client signature, peer ID derivation, and PoW puzzle
 func VerifyTransaction(tx *Transaction) error {
+	if err := verifyTransactionEvidence(tx); err != nil {
+		return err
+	}
+	aliasMutex.RLock()
+	defer aliasMutex.RUnlock()
+	return verifyConfirmedAlias(tx, confirmedAliasStore)
+}
+
+// verifyTransactionEvidence checks the owner-signed payload without consulting
+// pending registrations or network caches, which are not consensus state.
+func verifyTransactionEvidence(tx *Transaction) error {
+	if tx == nil {
+		return fmt.Errorf("missing transaction")
+	}
 	if tx.TxType != TxTypeRegisterAlias {
 		return fmt.Errorf("unsupported transaction type: %s", tx.TxType)
 	}
@@ -206,105 +235,92 @@ func VerifyTransaction(tx *Transaction) error {
 		return fmt.Errorf("invalid transaction ID")
 	}
 
-	// 5. Verify Alias is not already owned by another public key
-	aliasHash := GetAliasCoordinate(tx.Alias)
-	aliasMutex.RLock()
-	existing, exists := aliasStore[aliasHash]
-	aliasMutex.RUnlock()
-	if exists {
-		if !existing.PubKey.Equals(pubKey) {
-			return fmt.Errorf("alias %s is already owned by another key", tx.Alias)
-		}
-	}
-
 	return nil
 }
 
-// CalculateBlockHash computes the SHA-256 hash of block header fields
+func verifyConfirmedAlias(tx *Transaction, confirmed map[string]AliasRecord) error {
+	if existing, exists := confirmed[GetAliasCoordinate(tx.Alias)]; exists {
+		if existing.PeerID != tx.OwnerPeerID {
+			return fmt.Errorf("alias %s is already owned by another key", tx.Alias)
+		}
+		return fmt.Errorf("alias %s is already registered to this peer, redundant transaction", tx.Alias)
+	}
+	return nil
+}
+
+// CalculateTransactionsHash commits to the complete ordered transaction bodies,
+// including their signatures. Nil and empty bodies have the same empty commitment.
+func CalculateTransactionsHash(txs []Transaction) string {
+	if txs == nil {
+		txs = []Transaction{}
+	}
+	body, _ := json.Marshal(txs) // Transaction contains only JSON-safe scalar fields.
+	return fmt.Sprintf("%x", sha256.Sum256(body))
+}
+
+// blockHeaderSigningData is the versioned payload signed by every validator.
+func blockHeaderSigningData(header *BlockHeader) []byte {
+	return []byte(fmt.Sprintf("meshsage:block:v2:%d:%s:%d:%s:%s",
+		header.Height, header.PrevBlockHash, header.Timestamp,
+		header.ValidatorPeerID, header.TransactionsHash))
+}
+
+// CalculateBlockHash includes the validator-signed transaction commitment.
 func CalculateBlockHash(header *BlockHeader) string {
 	h := sha256.New()
-	h.Write([]byte(fmt.Sprintf("%d:%s:%d:%s:%s",
-		header.Height,
-		header.PrevBlockHash,
-		header.Timestamp,
-		header.ValidatorPeerID,
-		header.ValidatorSignature,
-	)))
+	h.Write(blockHeaderSigningData(header))
+	h.Write([]byte(":" + header.ValidatorSignature))
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
-// VerifyBlock validates block links, validator signatures, and transaction signatures
-func VerifyBlock(block *Block) error {
-	// 1. Verify height and links
-	blockchainMutex.RLock()
-	expectedHeight := latestBlockHeight + 1
-	expectedPrevHash := latestBlockHash
-	blockchainMutex.RUnlock()
-
-	if block.Header.Height != expectedHeight {
-		return fmt.Errorf("height mismatch: expected %d, got %d", expectedHeight, block.Header.Height)
+func verifyTransactionsCommitment(block *Block) error {
+	if block == nil {
+		return fmt.Errorf("missing block")
 	}
-	if block.Header.PrevBlockHash != expectedPrevHash {
-		return fmt.Errorf("prev block hash mismatch: expected %s, got %s", expectedPrevHash, block.Header.PrevBlockHash)
+	if block.Header.TransactionsHash == "" {
+		return fmt.Errorf("missing transaction commitment: legacy blockchain requires an authenticated v2 migration")
 	}
-
-	// 2. Verify validator signature
-	if !IsAuthorizedValidator(block.Header.ValidatorPeerID) {
-		return fmt.Errorf("block validator is not authorized: %s", block.Header.ValidatorPeerID)
+	if block.Header.TransactionsHash != CalculateTransactionsHash(block.Transactions) {
+		return fmt.Errorf("transaction commitment mismatch")
 	}
-	// For simplicity and bulletproof execution, we can skip public key extraction if not connected,
-	// but to make it completely secure:
-	// Find public key of validator in peerstore or reconstruct it from Peer ID
-	// Let's implement real signature verification!
-	valPeerID, err := peer.Decode(block.Header.ValidatorPeerID)
-	if err != nil {
-		return fmt.Errorf("invalid validator peer ID: %w", err)
-	}
-	// Extract public key
-	var pubKey crypto.PubKey
-	if globalHost != nil {
-		pubKey = globalHost.Peerstore().PubKey(valPeerID)
-	}
-	if pubKey == nil {
-		// Try extracting directly from Peer ID if it's an Identity / Ed25519 Peer ID
-		pubKey, err = valPeerID.ExtractPublicKey()
-		if err != nil {
-			// In tests, we might configure a test key or allow any signature if host is nil
-			if flag := false; flag {
-				return fmt.Errorf("could not retrieve validator public key: %w", err)
-			}
-		}
-	}
-
-	if pubKey != nil {
-		headerData := []byte(fmt.Sprintf("%d:%s:%d:%s",
-			block.Header.Height,
-			block.Header.PrevBlockHash,
-			block.Header.Timestamp,
-			block.Header.ValidatorPeerID,
-		))
-		sigBytes, err := base64.StdEncoding.DecodeString(block.Header.ValidatorSignature)
-		if err != nil {
-			return fmt.Errorf("failed to decode validator signature: %w", err)
-		}
-		ok, err := pubKey.Verify(headerData, sigBytes)
-		if err != nil || !ok {
-			return fmt.Errorf("invalid validator signature on block")
-		}
-	}
-
-	// 3. Verify block hash matches calculated hash
 	if block.BlockHash != CalculateBlockHash(&block.Header) {
 		return fmt.Errorf("invalid block hash")
 	}
+	return nil
+}
 
-	// 4. Verify all transactions in the block
-	for _, tx := range block.Transactions {
-		if err := VerifyTransaction(&tx); err != nil {
+// VerifyBlock validates the next block against confirmed ownership only.
+func VerifyBlock(block *Block) error {
+	blockchainMutex.RLock()
+	defer blockchainMutex.RUnlock()
+	aliasMutex.RLock()
+	defer aliasMutex.RUnlock()
+	return verifyBlockInternal(block, latestBlockHeight+1, latestBlockHash, confirmedAliasStore)
+}
+
+func verifyBlockInternal(block *Block, expectedHeight int64, expectedPrevHash string, confirmed map[string]AliasRecord) error {
+	if err := verifyTransactionsCommitment(block); err != nil {
+		return err
+	}
+	if err := verifyHeaderInternal(&block.Header, expectedHeight, expectedPrevHash); err != nil {
+		return err
+	}
+	seenAliases := make(map[string]bool, len(block.Transactions))
+	seenTxIDs := make(map[string]bool, len(block.Transactions))
+	for i := range block.Transactions {
+		tx := &block.Transactions[i]
+		if err := verifyTransactionEvidence(tx); err != nil {
 			return fmt.Errorf("invalid transaction %s inside block: %w", tx.TxID, err)
 		}
+		aliasHash := GetAliasCoordinate(tx.Alias)
+		if seenAliases[aliasHash] || seenTxIDs[tx.TxID] {
+			return fmt.Errorf("duplicate or conflicting transaction for alias %s inside block", tx.Alias)
+		}
+		if err := verifyConfirmedAlias(tx, confirmed); err != nil {
+			return err
+		}
+		seenAliases[aliasHash], seenTxIDs[tx.TxID] = true, true
 	}
-
 	return nil
 }
 
@@ -312,87 +328,94 @@ func VerifyBlock(block *Block) error {
 // State Applicator (Transitions)
 // -----------------------------------------------------------------------------
 
-// applyBlockTransactions executes alias mappings changes from a validated block.
-func applyBlockTransactions(block *Block) error {
-	aliasMutex.Lock()
-	defer aliasMutex.Unlock()
-
+// blockAliasProjection decodes already validated transactions for persistence.
+func blockAliasProjection(block *Block) ([]corestore.LedgerAlias, map[string]AliasRecord, error) {
+	aliases := make([]corestore.LedgerAlias, 0, len(block.Transactions))
+	records := make(map[string]AliasRecord, len(block.Transactions))
 	for _, tx := range block.Transactions {
-		if tx.TxType == TxTypeRegisterAlias {
-			aliasHash := GetAliasCoordinate(tx.Alias)
-			pubKeyBytes, err := base64.StdEncoding.DecodeString(tx.PubKeyBytesB64)
-			if err != nil {
-				continue
-			}
-			pubKey, err := crypto.UnmarshalPublicKey(pubKeyBytes)
-			if err != nil {
-				continue
-			}
-
-			// Persist to alias_store table
-			err = corestore.SaveAlias(aliasHash, tx.Alias, tx.OwnerPeerID, pubKeyBytes)
-			if err != nil {
-				logger.Error().Err(err).Str("alias", tx.Alias).Msg("Failed to persist alias to storage")
-				continue
-			}
-
-			// Save to in-memory store
-			aliasStore[aliasHash] = AliasRecord{PeerID: tx.OwnerPeerID, PubKey: pubKey}
-			pubKeyStr := base64.StdEncoding.EncodeToString(pubKeyBytes)
-			ownerStore[pubKeyStr] = tx.Alias
-			logger.Info().Str("alias", tx.Alias).Str("owner", tx.OwnerPeerID).Msg("BLOCKCHAIN STATE APPLIED: Alias registered")
+		pubKeyBytes, err := base64.StdEncoding.DecodeString(tx.PubKeyBytesB64)
+		if err != nil {
+			return nil, nil, err
 		}
+		pubKey, err := crypto.UnmarshalPublicKey(pubKeyBytes)
+		if err != nil {
+			return nil, nil, err
+		}
+		aliasHash := GetAliasCoordinate(tx.Alias)
+		aliases = append(aliases, corestore.LedgerAlias{Hash: aliasHash, Name: tx.Alias, PeerID: tx.OwnerPeerID, PubKeyBytes: pubKeyBytes})
+		records[aliasHash] = AliasRecord{PeerID: tx.OwnerPeerID, PubKey: pubKey}
 	}
-	return nil
+	return aliases, records, nil
 }
 
-// ReplayAllBlocks reads the blockchain from the SQLite DB and rebuilds the active state
+// ReplayAllBlocks verifies the stored chain before changing any projection.
+// Non-validators restore verified headers and confirmed ownership but retain
+// their query cache rather than rebuilding the alias projection.
 func ReplayAllBlocks() error {
+	resetAliasTrustCache()
+	blockchainMutex.Lock()
+	defer blockchainMutex.Unlock()
 	latestHeight, err := corestore.GetLatestBlockHeight()
 	if err != nil {
 		return err
 	}
-
-	aliasMutex.Lock()
-	// Clear active in-memory alias cache first
-	aliasStore = make(map[string]AliasRecord)
-	ownerStore = make(map[string]string)
-	aliasMutex.Unlock()
-
-	// Clear SQLite alias_store table so we replay cleanly from the blockchain ground truth
-	// Exception: keep group metadata aliases since they are stored in group_metadata table
-	if latestHeight >= 0 {
-		_, _ = corestore.DB.Exec(`DELETE FROM alias_store WHERE alias_name NOT IN (SELECT group_alias FROM group_metadata)`)
-	}
-
-	for h := int64(0); h <= latestHeight; h++ {
-		_, _, _, _, _, txsJSON, err := corestore.GetBlock(h)
+	confirmed := make(map[string]AliasRecord)
+	var projection []corestore.LedgerAlias
+	prevHash := ""
+	for height := int64(0); height <= latestHeight; height++ {
+		hash, prev, ts, validator, signature, txHash, txsJSON, err := corestore.GetCommittedBlock(height)
 		if err != nil {
-			return fmt.Errorf("failed to fetch block %d during replay: %w", h, err)
+			return fmt.Errorf("failed to fetch block %d during replay: %w", height, err)
 		}
-
-		var txs []Transaction
-		if err := json.Unmarshal([]byte(txsJSON), &txs); err != nil {
-			return fmt.Errorf("failed to parse block %d transactions during replay: %w", h, err)
+		block := &Block{Header: BlockHeader{Height: height, PrevBlockHash: prev, Timestamp: ts,
+			ValidatorPeerID: validator, ValidatorSignature: signature, TransactionsHash: txHash}, BlockHash: hash}
+		if err := verifyHeaderInternal(&block.Header, height, prevHash); err != nil {
+			return fmt.Errorf("invalid stored header %d during replay: %w", height, err)
 		}
-
-		block := &Block{
-			Header: BlockHeader{Height: h},
+		if hash != CalculateBlockHash(&block.Header) {
+			return fmt.Errorf("invalid stored block hash at height %d", height)
 		}
-		block.Transactions = txs
-		_ = applyBlockTransactions(block)
+		if txsJSON == "null" {
+			if corenet.IsDedicated || !corenet.IsClientOnly {
+				return fmt.Errorf("missing full block body at height %d", height)
+			}
+		} else {
+			if err := json.Unmarshal([]byte(txsJSON), &block.Transactions); err != nil {
+				return fmt.Errorf("failed to parse block %d transactions during replay: %w", height, err)
+			}
+			if err := verifyBlockInternal(block, height, prevHash, confirmed); err != nil {
+				return fmt.Errorf("invalid stored block %d during replay: %w", height, err)
+			}
+			aliases, records, err := blockAliasProjection(block)
+			if err != nil {
+				return err
+			}
+			projection = append(projection, aliases...)
+			for aliasHash, record := range records {
+				confirmed[aliasHash] = record
+			}
+		}
+		prevHash = hash
 	}
-
-	blockchainMutex.Lock()
-	latestBlockHeight = latestHeight
-	if latestHeight >= 0 {
-		hash, _, _, _, _, _, _ := corestore.GetBlock(latestHeight)
-		latestBlockHash = hash
-	} else {
-		latestBlockHash = ""
+	if corenet.IsDedicated && latestHeight >= 0 {
+		if err := corestore.ReplaceLedgerAliases(projection); err != nil {
+			return fmt.Errorf("failed to persist replayed aliases: %w", err)
+		}
 	}
-	blockchainMutex.Unlock()
-
+	aliasMutex.Lock()
+	confirmedAliasStore = confirmed
+	if corenet.IsDedicated {
+		aliasStore = make(map[string]AliasRecord, len(confirmed))
+		ownerStore = make(map[string]string, len(confirmed))
+		for aliasHash, record := range confirmed {
+			aliasStore[aliasHash] = record
+		}
+		for _, alias := range projection {
+			ownerStore[base64.StdEncoding.EncodeToString(alias.PubKeyBytes)] = alias.Name
+		}
+	}
+	aliasMutex.Unlock()
+	latestBlockHeight, latestBlockHash = latestHeight, prevHash
 	logger.Info().Int64("height", latestHeight).Msg("Blockchain state replayed successfully")
 	return nil
 }
@@ -402,6 +425,8 @@ func ReplayAllBlocks() error {
 // -----------------------------------------------------------------------------
 
 func AddToMempool(tx Transaction) error {
+	blockchainMutex.RLock()
+	defer blockchainMutex.RUnlock()
 	if err := VerifyTransaction(&tx); err != nil {
 		return err
 	}
@@ -425,34 +450,37 @@ func AddToMempool(tx Transaction) error {
 }
 
 // -----------------------------------------------------------------------------
-// Sync-Query Direct Protocol (/meshsage/block-sync-query/1.0.0)
+// Sync-Query Direct Protocol (/meshsage/block-sync-query/2.0.0)
 // -----------------------------------------------------------------------------
 
 func setupBlockSyncQueryProtocol(h host.Host) {
 	h.SetStreamHandler(BlockSyncQueryProtocolID, func(s network.Stream) {
 		defer s.Close()
 		buf := bufio.NewReader(s)
-		reqLine, err := buf.ReadString('\n')
+		reqLineBytes, err := readLimitedLine(buf, 256)
 		if err != nil {
 			return
 		}
-		reqLine = strings.TrimSpace(reqLine)
+		reqLine := strings.TrimSpace(string(reqLineBytes))
 		parts := strings.Split(reqLine, " ")
 		if len(parts) == 3 && parts[0] == "SYNC_REQUEST" {
-			var start, end int64
-			_, _ = fmt.Sscanf(parts[1], "%d", &start)
-			_, _ = fmt.Sscanf(parts[2], "%d", &end)
-
+			start, end, ok := parseSyncRange(parts[1], parts[2], maxBlockSyncBatch)
+			if !ok {
+				return
+			}
 			if start == -1 && end == -1 {
-				latestH, _ := corestore.GetLatestBlockHeight()
-				start = latestH
-				end = latestH
+				latestH, err := corestore.GetLatestBlockHeight()
+				if err != nil || latestH < 0 {
+					_, _ = s.Write([]byte("SYNC_END\n"))
+					return
+				}
+				start, end = latestH, latestH
 			}
 
 			logger.Debug().Int64("start", start).Int64("end", end).Msg("BLOCK SYNC QUERY: Received block request range")
 
 			for hVal := start; hVal <= end; hVal++ {
-				hash, prevHash, ts, val, sig, txsJSON, err := corestore.GetBlock(hVal)
+				hash, prevHash, ts, val, sig, txHash, txsJSON, err := corestore.GetCommittedBlock(hVal)
 				if err != nil {
 					break
 				}
@@ -463,15 +491,21 @@ func setupBlockSyncQueryProtocol(h host.Host) {
 						Timestamp:          ts,
 						ValidatorPeerID:    val,
 						ValidatorSignature: sig,
+						TransactionsHash:   txHash,
 					},
 					BlockHash: hash,
 				}
-				_ = json.Unmarshal([]byte(txsJSON), &block.Transactions)
+				if txsJSON == "null" || json.Unmarshal([]byte(txsJSON), &block.Transactions) != nil || verifyTransactionsCommitment(&block) != nil {
+					break
+				}
 
 				blockBytes, _ := json.Marshal(block)
 				_, err = s.Write(append(blockBytes, '\n'))
 				if err != nil {
 					return
+				}
+				if hVal == end {
+					break
 				}
 			}
 			_, _ = s.Write([]byte("SYNC_END\n"))
@@ -483,27 +517,32 @@ func setupBlockHeaderQueryProtocol(h host.Host) {
 	h.SetStreamHandler(BlockHeaderSyncQueryProtocolID, func(s network.Stream) {
 		defer s.Close()
 		buf := bufio.NewReader(s)
-		reqLine, err := buf.ReadString('\n')
+		reqLineBytes, err := readLimitedLine(buf, 256)
 		if err != nil {
 			return
 		}
-		reqLine = strings.TrimSpace(reqLine)
+		reqLine := strings.TrimSpace(string(reqLineBytes))
 		parts := strings.Split(reqLine, " ")
 		if len(parts) == 3 && parts[0] == "HEADER_REQUEST" {
-			var start, end int64
-			_, _ = fmt.Sscanf(parts[1], "%d", &start)
-			_, _ = fmt.Sscanf(parts[2], "%d", &end)
-
+			// Legacy header clients request the full gap in one stream; bound that
+			// compatibility range while new clients continue using 128-header batches.
+			start, end, ok := parseSyncRange(parts[1], parts[2], maxHeaderSyncRequest)
+			if !ok {
+				return
+			}
 			if start == -1 && end == -1 {
-				latestH, _ := corestore.GetLatestBlockHeight()
-				start = latestH
-				end = latestH
+				latestH, err := corestore.GetLatestBlockHeight()
+				if err != nil || latestH < 0 {
+					_, _ = s.Write([]byte("HEADER_END\n"))
+					return
+				}
+				start, end = latestH, latestH
 			}
 
 			logger.Debug().Int64("start", start).Int64("end", end).Msg("BLOCK HEADER QUERY: Received header request range")
 
 			for hVal := start; hVal <= end; hVal++ {
-				_, prevHash, ts, val, sig, _, err := corestore.GetBlock(hVal)
+				_, prevHash, ts, val, sig, txHash, _, err := corestore.GetCommittedBlock(hVal)
 				if err != nil {
 					break
 				}
@@ -513,11 +552,15 @@ func setupBlockHeaderQueryProtocol(h host.Host) {
 					Timestamp:          ts,
 					ValidatorPeerID:    val,
 					ValidatorSignature: sig,
+					TransactionsHash:   txHash,
 				}
 				headerBytes, _ := json.Marshal(header)
 				_, err = s.Write(append(headerBytes, '\n'))
 				if err != nil {
 					return
+				}
+				if hVal == end {
+					break
 				}
 			}
 			_, _ = s.Write([]byte("HEADER_END\n"))
@@ -525,18 +568,61 @@ func setupBlockHeaderQueryProtocol(h host.Host) {
 	})
 }
 
+func parseSyncRange(startText, endText string, maxCount int64) (int64, int64, bool) {
+	start, err := strconv.ParseInt(startText, 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	end, err := strconv.ParseInt(endText, 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	if start == -1 && end == -1 {
+		return start, end, true
+	}
+	if start < 0 || end < start || maxCount <= 0 || end-start >= maxCount {
+		return 0, 0, false
+	}
+	return start, end, true
+}
+
+// readLimitedLine bounds allocation for newline-delimited peer responses.
+func readLimitedLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
+	line := make([]byte, 0, min(maxBytes, 4096))
+	for {
+		fragment, err := r.ReadSlice('\n')
+		if len(line)+len(fragment) > maxBytes {
+			return nil, fmt.Errorf("peer response line exceeds %d bytes", maxBytes)
+		}
+		line = append(line, fragment...)
+		if err == nil {
+			return line, nil
+		}
+		if err != bufio.ErrBufferFull {
+			return nil, err
+		}
+	}
+}
+
 func RequestHeadersFromPeer(ctx context.Context, h host.Host, p peer.ID, startHeight, endHeight int64) ([]BlockHeader, error) {
+	if !(startHeight == -1 && endHeight == -1) {
+		if _, _, ok := parseSyncRange(strconv.FormatInt(startHeight, 10), strconv.FormatInt(endHeight, 10), maxHeaderSyncBatch); !ok {
+			return nil, fmt.Errorf("header request range %d..%d is invalid or exceeds %d headers", startHeight, endHeight, maxHeaderSyncBatch)
+		}
+	}
 	dialCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
 	corenet.AllowPeerExplicitly(p)
 	defer corenet.RemoveExplicitPeer(p)
 
-	s, err := h.NewStream(dialCtx, p, BlockHeaderSyncQueryProtocolID)
+	s, err := openMeshsageStream(dialCtx, h, p, BlockHeaderSyncQueryProtocolID)
 	if err != nil {
 		return nil, err
 	}
 	defer s.Close()
+	stopCancel := context.AfterFunc(ctx, func() { _ = s.Reset() })
+	defer stopCancel()
 
 	cmd := fmt.Sprintf("HEADER_REQUEST %d %d\n", startHeight, endHeight)
 	_ = s.SetWriteDeadline(time.Now().Add(3 * time.Second))
@@ -544,21 +630,26 @@ func RequestHeadersFromPeer(ctx context.Context, h host.Host, p peer.ID, startHe
 		return nil, err
 	}
 
-	_ = s.SetReadDeadline(time.Now().Add(10 * time.Second))
+	_ = s.SetReadDeadline(time.Now().Add(5 * time.Second))
 	reader := bufio.NewReader(s)
 
 	var headers []BlockHeader
+	ended := false
 	for {
-		line, err := reader.ReadString('\n')
+		lineBytes, err := readLimitedLine(reader, maxHeaderLineBytes)
 		if err != nil {
 			if err == io.EOF {
-				break
+				return nil, fmt.Errorf("peer closed header response before HEADER_END")
 			}
 			return nil, err
 		}
-		line = strings.TrimSpace(line)
-		if line == "HEADER_END" || line == "" {
+		line := strings.TrimSpace(string(lineBytes))
+		if line == "HEADER_END" {
+			ended = true
 			break
+		}
+		if line == "" {
+			return nil, fmt.Errorf("peer returned an empty header line")
 		}
 
 		var header BlockHeader
@@ -566,22 +657,40 @@ func RequestHeadersFromPeer(ctx context.Context, h host.Host, p peer.ID, startHe
 			return nil, err
 		}
 		headers = append(headers, header)
+		if len(headers) > int(maxHeaderSyncBatch) {
+			return nil, fmt.Errorf("peer returned too many headers")
+		}
+	}
+	if !ended {
+		return nil, fmt.Errorf("peer did not terminate header response")
+	}
+	if startHeight == -1 && endHeight == -1 {
+		if len(headers) > 1 {
+			return nil, fmt.Errorf("peer returned more than one tip header")
+		}
+	} else if int64(len(headers)) > endHeight-startHeight+1 {
+		return nil, fmt.Errorf("peer returned more headers than requested")
 	}
 	return headers, nil
 }
 
 func RequestSingleBlockFromPeer(ctx context.Context, h host.Host, p peer.ID, height int64) (*Block, error) {
+	if height < 0 {
+		return nil, fmt.Errorf("invalid block height")
+	}
 	dialCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
 	corenet.AllowPeerExplicitly(p)
 	defer corenet.RemoveExplicitPeer(p)
 
-	s, err := h.NewStream(dialCtx, p, BlockSyncQueryProtocolID)
+	s, err := openMeshsageStream(dialCtx, h, p, BlockSyncQueryProtocolID)
 	if err != nil {
 		return nil, err
 	}
 	defer s.Close()
+	stopCancel := context.AfterFunc(ctx, func() { _ = s.Reset() })
+	defer stopCancel()
 
 	cmd := fmt.Sprintf("SYNC_REQUEST %d %d\n", height, height)
 	_ = s.SetWriteDeadline(time.Now().Add(3 * time.Second))
@@ -591,11 +700,11 @@ func RequestSingleBlockFromPeer(ctx context.Context, h host.Host, p peer.ID, hei
 
 	_ = s.SetReadDeadline(time.Now().Add(5 * time.Second))
 	reader := bufio.NewReader(s)
-	line, err := reader.ReadString('\n')
+	lineBytes, err := readLimitedLine(reader, maxBlockLineBytes)
 	if err != nil {
 		return nil, err
 	}
-	line = strings.TrimSpace(line)
+	line := strings.TrimSpace(string(lineBytes))
 	if line == "SYNC_END" || line == "" {
 		return nil, fmt.Errorf("block not found on relay")
 	}
@@ -617,60 +726,71 @@ func VerifyHeader(header *BlockHeader) error {
 }
 
 func verifyHeaderInternal(header *BlockHeader, expectedHeight int64, expectedPrevHash string) error {
+	if header == nil {
+		return fmt.Errorf("missing block header")
+	}
 	if header.Height != expectedHeight {
 		return fmt.Errorf("header height mismatch: expected %d, got %d", expectedHeight, header.Height)
 	}
 	if header.PrevBlockHash != expectedPrevHash {
 		return fmt.Errorf("header prev hash mismatch: expected %s, got %s", expectedPrevHash, header.PrevBlockHash)
 	}
-
+	if header.TransactionsHash == "" {
+		return fmt.Errorf("missing transaction commitment: legacy blockchain requires an authenticated v2 migration")
+	}
+	commitment, err := hex.DecodeString(header.TransactionsHash)
+	if err != nil || len(commitment) != sha256.Size || strings.ToLower(header.TransactionsHash) != header.TransactionsHash {
+		return fmt.Errorf("invalid transaction commitment")
+	}
 	if !IsAuthorizedValidator(header.ValidatorPeerID) {
 		return fmt.Errorf("header validator is not authorized: %s", header.ValidatorPeerID)
 	}
-
 	valPeerID, err := peer.Decode(header.ValidatorPeerID)
 	if err != nil {
 		return fmt.Errorf("invalid validator peer ID: %w", err)
 	}
-
 	var pubKey crypto.PubKey
 	if globalHost != nil {
 		pubKey = globalHost.Peerstore().PubKey(valPeerID)
 	}
 	if pubKey == nil {
 		pubKey, err = valPeerID.ExtractPublicKey()
-		if err != nil {
-			// In test mode we can proceed if pubkey is unavailable
+		if err != nil || pubKey == nil {
+			return fmt.Errorf("could not retrieve validator public key for %s", header.ValidatorPeerID)
 		}
 	}
-
-	if pubKey != nil {
-		headerData := []byte(fmt.Sprintf("%d:%s:%d:%s",
-			header.Height,
-			header.PrevBlockHash,
-			header.Timestamp,
-			header.ValidatorPeerID,
-		))
-		sigBytes, err := base64.StdEncoding.DecodeString(header.ValidatorSignature)
-		if err != nil {
-			return fmt.Errorf("failed to decode signature: %w", err)
-		}
-		ok, err := pubKey.Verify(headerData, sigBytes)
-		if err != nil || !ok {
-			return fmt.Errorf("invalid validator signature on header")
-		}
+	derivedID, err := peer.IDFromPublicKey(pubKey)
+	if err != nil || derivedID != valPeerID {
+		return fmt.Errorf("validator public key does not match peer ID")
+	}
+	sigBytes, err := base64.StdEncoding.DecodeString(header.ValidatorSignature)
+	if err != nil {
+		return fmt.Errorf("failed to decode validator signature: %w", err)
+	}
+	ok, err := pubKey.Verify(blockHeaderSigningData(header), sigBytes)
+	if err != nil || !ok {
+		return fmt.Errorf("invalid validator signature on header")
 	}
 	return nil
 }
 
 func VerifyAndAddHeader(header *BlockHeader) error {
+	if header == nil {
+		return fmt.Errorf("missing block header")
+	}
 	blockchainMutex.Lock()
 	defer blockchainMutex.Unlock()
 
+	if err := verifyHeaderInternal(header, header.Height, header.PrevBlockHash); err != nil {
+		return err
+	}
 	if header.Height <= latestBlockHeight {
 		// Double-signing check
 		hash, _, _, _, _, _, err := corestore.GetBlock(header.Height)
-		if err == nil && hash != "" {
+		if err != nil {
+			return fmt.Errorf("existing header unavailable at height %d: %w", header.Height, err)
+		}
+		if hash != "" {
 			newHash := CalculateBlockHash(header)
 			if hash != newHash {
 				logger.Error().
@@ -695,14 +815,15 @@ func VerifyAndAddHeader(header *BlockHeader) error {
 	}
 
 	hash := CalculateBlockHash(header)
-	err = corestore.SaveBlock(
+	err = corestore.SaveCommittedBlock(
 		header.Height,
 		hash,
 		header.PrevBlockHash,
 		header.Timestamp,
 		header.ValidatorPeerID,
 		header.ValidatorSignature,
-		"[]",
+		header.TransactionsHash,
+		"null",
 	)
 	if err != nil {
 		return err
@@ -714,80 +835,254 @@ func VerifyAndAddHeader(header *BlockHeader) error {
 	return nil
 }
 
-func startHeaderSyncLoop(ctx context.Context, h host.Host) {
-	ticker := time.NewTicker(30 * time.Second)
-	go func() {
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				peers := h.Network().Peers()
-				if len(peers) == 0 {
-					continue
-				}
+// syncHeadersFromPeer advances only through individually authenticated headers
+// linked to the local tip. A remote height is never needed or trusted.
+func syncHeadersFromPeer(ctx context.Context, h host.Host, p peer.ID, targetHeight *int64, workLimit int64) (caughtUp bool, err error) {
+	select {
+	case headerSyncGate <- struct{}{}:
+		defer func() { <-headerSyncGate }()
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+	if workLimit <= 0 {
+		return false, fmt.Errorf("header sync work limit must be positive")
+	}
+	blockchainMutex.RLock()
+	current := latestBlockHeight
+	blockchainMutex.RUnlock()
+	if targetHeight != nil && *targetHeight <= current {
+		return true, nil
+	}
+	const maxHeight int64 = 1<<63 - 1
+	targetDistance := func(from int64) int64 {
+		if targetHeight == nil || *targetHeight <= from {
+			return 0
+		}
+		if from < 0 {
+			if *targetHeight == maxHeight {
+				return maxHeight
+			}
+			return *targetHeight + 1
+		}
+		return *targetHeight - from
+	}
 
-				var relayID peer.ID
-				var found bool
-				for _, p := range peers {
-					protos, err := h.Peerstore().GetProtocols(p)
-					if err == nil {
-						for _, proto := range protos {
-							if string(proto) == "/p2p-core/infra/dedicated/1.1.0" {
-								relayID = p
-								found = true
-								break
-							}
-						}
-					}
-					if found {
-						break
-					}
-				}
-
-				if !found {
-					continue
-				}
-
-				headers, err := RequestHeadersFromPeer(ctx, h, relayID, -1, -1)
-				if err != nil || len(headers) == 0 {
-					continue
-				}
-				relayLatestHeader := headers[0]
-
+	workDone := int64(0)
+	for workDone < workLimit {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		blockchainMutex.RLock()
+		current = latestBlockHeight
+		blockchainMutex.RUnlock()
+		if targetHeight != nil && current >= *targetHeight {
+			return true, nil
+		}
+		if current == maxHeight {
+			return targetHeight == nil || *targetHeight <= current, nil
+		}
+		remaining := workLimit - workDone
+		count := min(maxHeaderSyncBatch, remaining)
+		if targetHeight != nil && targetDistance(current) < count {
+			count = targetDistance(current)
+		}
+		if count <= 0 {
+			return targetHeight == nil, nil
+		}
+		start := current + 1
+		if current >= 0 && count > maxHeight-current {
+			count = maxHeight - current
+		}
+		end := start + count - 1
+		headers, requestErr := RequestHeadersFromPeer(ctx, h, p, start, end)
+		if requestErr != nil {
+			return false, requestErr
+		}
+		if len(headers) == 0 {
+			if targetHeight != nil && current < *targetHeight {
+				return false, fmt.Errorf("peer has no header at required height %d", start)
+			}
+			return true, nil
+		}
+		for i := range headers {
+			header := headers[i]
+			if header.Height != start+int64(i) {
+				return false, fmt.Errorf("peer returned non-contiguous header at position %d", i)
+			}
+			if err := VerifyAndAddHeader(&header); err != nil {
+				return false, fmt.Errorf("verify header %d: %w", header.Height, err)
+			}
+			workDone++
+		}
+		if targetHeight != nil {
+			blockchainMutex.RLock()
+			current = latestBlockHeight
+			blockchainMutex.RUnlock()
+			if current >= *targetHeight {
+				return true, nil
+			}
+		}
+		if int64(len(headers)) < count {
+			if targetHeight != nil {
 				blockchainMutex.RLock()
-				currentH := latestBlockHeight
+				current = latestBlockHeight
 				blockchainMutex.RUnlock()
-
-				if relayLatestHeader.Height > currentH {
-					logger.Info().Int64("current", currentH).Int64("relay", relayLatestHeader.Height).Msg("BLOCKCHAIN CLIENT: Syncing block headers from relay")
-					fetchedHeaders, err := RequestHeadersFromPeer(ctx, h, relayID, currentH+1, relayLatestHeader.Height)
-					if err == nil {
-						for _, header := range fetchedHeaders {
-							tempHeader := header
-							err := VerifyAndAddHeader(&tempHeader)
-							if err != nil {
-								logger.Error().Err(err).Int64("height", header.Height).Msg("BLOCKCHAIN CLIENT: Failed to verify synced header")
-								break
-							}
-						}
-					}
+				if current < *targetHeight {
+					return false, fmt.Errorf("peer stopped before required header height %d", *targetHeight)
 				}
 			}
+			return true, nil
+		}
+	}
+	if targetHeight != nil {
+		blockchainMutex.RLock()
+		current = latestBlockHeight
+		blockchainMutex.RUnlock()
+		if current >= *targetHeight {
+			return true, nil
+		}
+		return false, fmt.Errorf("header sync work limit reached at height %d", current)
+	}
+	return false, nil
+}
+
+// ensureHeaderForAliasProof imports a bounded, sequentially verified header gap
+// from the peer that supplied the alias result before its block is considered.
+func ensureHeaderForAliasProof(ctx context.Context, h host.Host, p peer.ID, height int64) error {
+	if height < 0 {
+		return fmt.Errorf("invalid alias proof height")
+	}
+	proofCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	_, err := syncHeadersFromPeer(proofCtx, h, p, &height, maxHeaderSyncWork)
+	return err
+}
+
+const (
+	headerSyncInitialFailureDelay = 1500 * time.Millisecond
+	headerSyncMaxRetryDelay       = 300 * time.Second
+	headerSyncInitialIdleDelay    = 60 * time.Second
+)
+
+type headerSyncRound struct {
+	foundRelay     bool
+	relaySucceeded bool
+	progressed     bool
+	caughtUp       bool
+}
+
+type headerSyncRetryState struct {
+	consecutiveFailures int
+	idleDelay           time.Duration
+}
+
+func (s *headerSyncRetryState) nextDelay(round headerSyncRound) time.Duration {
+	if round.progressed || (round.foundRelay && round.relaySucceeded && !round.caughtUp) {
+		s.consecutiveFailures = 0
+		s.idleDelay = headerSyncInitialIdleDelay
+		return time.Duration(1+rand.IntN(2)) * time.Second
+	}
+
+	if round.foundRelay && !round.relaySucceeded {
+		s.consecutiveFailures++
+		s.idleDelay = headerSyncInitialIdleDelay
+		return jitteredRetryDelay(s.consecutiveFailures)
+	}
+
+	s.consecutiveFailures = 0
+	if s.idleDelay == 0 {
+		s.idleDelay = headerSyncInitialIdleDelay
+	}
+	spread := s.idleDelay / 5
+	delay := s.idleDelay - spread + time.Duration(rand.Int64N(int64(2*spread)+1))
+	s.idleDelay = min(s.idleDelay*2, headerSyncMaxRetryDelay)
+	return delay
+}
+
+func jitteredRetryDelay(failures int) time.Duration {
+	if failures < 1 {
+		failures = 1
+	}
+	delay := headerSyncInitialFailureDelay
+	for i := 1; i < failures && delay < headerSyncMaxRetryDelay; i++ {
+		delay = min(delay*2, headerSyncMaxRetryDelay)
+	}
+	spread := delay / 5
+	jittered := delay - spread + time.Duration(rand.Int64N(int64(2*spread)+1))
+	return min(jittered, headerSyncMaxRetryDelay)
+}
+
+func startHeaderSyncLoop(ctx context.Context, h host.Host) {
+	go func() {
+		delay := time.Duration(500+rand.IntN(1500)) * time.Millisecond
+		retry := headerSyncRetryState{}
+		for {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+
+			caughtUp := true
+			foundRelay := false
+			relaySucceeded := false
+			blockchainMutex.RLock()
+			beforeHeight := latestBlockHeight
+			blockchainMutex.RUnlock()
+			for _, relayID := range h.Network().Peers() {
+				protos, err := h.Peerstore().GetProtocols(relayID)
+				if err != nil || !containsProtocol(protos, "/p2p-core/infra/dedicated/1.1.0") {
+					continue
+				}
+				foundRelay = true
+				peerCaughtUp, syncErr := syncHeadersFromPeer(ctx, h, relayID, nil, maxHeaderSyncWork)
+				if syncErr == nil {
+					caughtUp = peerCaughtUp
+					relaySucceeded = true
+					break
+				}
+				caughtUp = false
+				logger.Debug().Err(syncErr).Str("relay", relayID.String()).Msg("BLOCKCHAIN CLIENT: Header catchup attempt failed")
+			}
+			blockchainMutex.RLock()
+			afterHeight := latestBlockHeight
+			blockchainMutex.RUnlock()
+			// Earlier relay errors do not matter if a later relay completed a
+			// successful round. Only an all-relay-failed round backs off.
+			// Validated progress and successful bounded batches stay on the fast path.
+			delay = retry.nextDelay(headerSyncRound{
+				foundRelay:     foundRelay,
+				relaySucceeded: relaySucceeded,
+				progressed:     afterHeight > beforeHeight,
+				caughtUp:       caughtUp,
+			})
 		}
 	}()
 }
 
+func containsProtocol(protocols []libprotocol.ID, target string) bool {
+	for _, p := range protocols {
+		if string(p) == target {
+			return true
+		}
+	}
+	return false
+}
+
 // RequestBlocksFromPeer fetches missing blocks from a peer to sync up
 func RequestBlocksFromPeer(ctx context.Context, h host.Host, p peer.ID, startHeight, endHeight int64) error {
+	if _, _, ok := parseSyncRange(strconv.FormatInt(startHeight, 10), strconv.FormatInt(endHeight, 10), maxBlockSyncBatch); !ok {
+		return fmt.Errorf("block request range is invalid or exceeds %d blocks", maxBlockSyncBatch)
+	}
 	dialCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
 	corenet.AllowPeerExplicitly(p)
 	defer corenet.RemoveExplicitPeer(p)
 
-	s, err := h.NewStream(dialCtx, p, BlockSyncQueryProtocolID)
+	s, err := openMeshsageStream(dialCtx, h, p, BlockSyncQueryProtocolID)
 	if err != nil {
 		return err
 	}
@@ -803,14 +1098,14 @@ func RequestBlocksFromPeer(ctx context.Context, h host.Host, p peer.ID, startHei
 	reader := bufio.NewReader(s)
 
 	for {
-		line, err := reader.ReadString('\n')
+		lineBytes, err := readLimitedLine(reader, maxBlockLineBytes)
 		if err != nil {
 			if err == io.EOF {
 				break
 			}
 			return err
 		}
-		line = strings.TrimSpace(line)
+		line := strings.TrimSpace(string(lineBytes))
 		if line == "SYNC_END" || line == "" {
 			break
 		}
@@ -831,44 +1126,61 @@ func RequestBlocksFromPeer(ctx context.Context, h host.Host, p peer.ID, startHei
 
 // VerifyAndAddBlock validates block, saves to DB, updates state, and advances latest height
 func VerifyAndAddBlock(block *Block) error {
+	if block == nil {
+		return fmt.Errorf("missing block")
+	}
 	blockchainMutex.Lock()
 	defer blockchainMutex.Unlock()
-
-	// Check if already applied
+	// Even repeat messages must authenticate the complete body.
+	if err := verifyTransactionsCommitment(block); err != nil {
+		return err
+	}
 	if block.Header.Height <= latestBlockHeight {
-		return nil // Already have it
+		if err := verifyHeaderInternal(&block.Header, block.Header.Height, block.Header.PrevBlockHash); err != nil {
+			return err
+		}
+		hash, _, _, _, _, _, err := corestore.GetBlock(block.Header.Height)
+		if err != nil {
+			return err
+		}
+		if hash != block.BlockHash {
+			return fmt.Errorf("conflicting block at height %d", block.Header.Height)
+		}
+		return nil
 	}
-
-	if block.Header.Height > latestBlockHeight+1 {
-		return fmt.Errorf("block is in the future: current %d, got %d", latestBlockHeight, block.Header.Height)
-	}
-
-	// Perform verification
-	// Temporarily release mutex for block verification to prevent lock issues if it queries states
-	blockchainMutex.Unlock()
-	err := VerifyBlock(block)
-	blockchainMutex.Lock()
+	aliasMutex.RLock()
+	err := verifyBlockInternal(block, latestBlockHeight+1, latestBlockHash, confirmedAliasStore)
+	aliasMutex.RUnlock()
 	if err != nil {
 		return err
 	}
-
-	// Persist
-	txsJSONBytes, _ := json.Marshal(block.Transactions)
-	err = corestore.SaveBlock(
-		block.Header.Height,
-		block.BlockHash,
-		block.Header.PrevBlockHash,
-		block.Header.Timestamp,
-		block.Header.ValidatorPeerID,
-		block.Header.ValidatorSignature,
-		string(txsJSONBytes),
-	)
+	aliases, records, err := blockAliasProjection(block)
 	if err != nil {
 		return err
 	}
-
-	// Apply transactions to alias mapping
-	_ = applyBlockTransactions(block)
+	txs := block.Transactions
+	if txs == nil {
+		txs = []Transaction{}
+	}
+	txsJSONBytes, err := json.Marshal(txs)
+	if err != nil {
+		return err
+	}
+	err = corestore.SaveCommittedBlockAndAliases(block.Header.Height, block.BlockHash,
+		block.Header.PrevBlockHash, block.Header.Timestamp, block.Header.ValidatorPeerID,
+		block.Header.ValidatorSignature, block.Header.TransactionsHash, string(txsJSONBytes), aliases)
+	if err != nil {
+		return err
+	}
+	aliasMutex.Lock()
+	for aliasHash, record := range records {
+		confirmedAliasStore[aliasHash] = record
+		aliasStore[aliasHash] = record
+	}
+	for _, alias := range aliases {
+		ownerStore[base64.StdEncoding.EncodeToString(alias.PubKeyBytes)] = alias.Name
+	}
+	aliasMutex.Unlock()
 
 	// Clean applied transactions from mempool
 	mempoolMutex.Lock()
@@ -876,7 +1188,7 @@ func VerifyAndAddBlock(block *Block) error {
 	for _, memTx := range mempool {
 		applied := false
 		for _, blockTx := range block.Transactions {
-			if memTx.TxID == blockTx.TxID {
+			if memTx.Alias == blockTx.Alias {
 				applied = true
 				break
 			}
@@ -896,7 +1208,7 @@ func VerifyAndAddBlock(block *Block) error {
 }
 
 // -----------------------------------------------------------------------------
-// GossipSub Synchronization (/meshsage/block-sync/1.0.0)
+// GossipSub Synchronization (/meshsage/block-sync/2.0.0)
 // -----------------------------------------------------------------------------
 
 func getBlockSyncTopic() (*pubsub.Topic, error) {
@@ -981,7 +1293,8 @@ func BroadcastBlock(ctx context.Context, block *Block) {
 // -----------------------------------------------------------------------------
 
 func startBlockProductionLoop(ctx context.Context, h host.Host) {
-	blockProducerClose = make(chan struct{})
+	producerClose := make(chan struct{})
+	blockProducerClose = producerClose
 	ticker := time.NewTicker(10 * time.Second)
 
 	go func() {
@@ -990,7 +1303,7 @@ func startBlockProductionLoop(ctx context.Context, h host.Host) {
 			select {
 			case <-ctx.Done():
 				return
-			case <-blockProducerClose:
+			case <-producerClose:
 				return
 			case <-ticker.C:
 				mempoolMutex.Lock()
@@ -1018,10 +1331,11 @@ func startBlockProductionLoop(ctx context.Context, h host.Host) {
 				}
 
 				header := BlockHeader{
-					Height:          nextHeight,
-					PrevBlockHash:   prevHash,
-					Timestamp:       ts,
-					ValidatorPeerID: h.ID().String(),
+					Height:           nextHeight,
+					PrevBlockHash:    prevHash,
+					Timestamp:        ts,
+					ValidatorPeerID:  h.ID().String(),
+					TransactionsHash: CalculateTransactionsHash(txsToProcess),
 				}
 
 				// Sign block header with validator private key
@@ -1031,12 +1345,7 @@ func startBlockProductionLoop(ctx context.Context, h host.Host) {
 					continue
 				}
 
-				headerData := []byte(fmt.Sprintf("%d:%s:%d:%s",
-					header.Height,
-					header.PrevBlockHash,
-					header.Timestamp,
-					header.ValidatorPeerID,
-				))
+				headerData := blockHeaderSigningData(&header)
 				sigBytes, err := privKey.Sign(headerData)
 				if err != nil {
 					logger.Error().Err(err).Msg("Consensus loop: failed to sign block header")
@@ -1083,7 +1392,12 @@ func InitializeBlockchain(ctx context.Context, h host.Host) {
 	// Replay all blocks from SQLite to populate in-memory aliasState
 	err := ReplayAllBlocks()
 	if err != nil {
-		logger.Error().Err(err).Msg("Failed to replay blockchain blocks on startup")
+		logger.Error().Err(err).Msg("Failed to replay blockchain blocks on startup; blockchain engine disabled until authenticated migration or storage repair")
+		syncCancel()
+		blockchainMutex.Lock()
+		blockchainInitialized = false
+		blockchainMutex.Unlock()
+		return
 	}
 
 	// Setup Stream handler for Direct range sync
@@ -1109,6 +1423,11 @@ func InitializeBlockchain(ctx context.Context, h host.Host) {
 
 	// Query seeds for latest block on start up to catch up
 	go func() {
+		// Client-only nodes keep startup light by syncing signed headers. Alias
+		// resolution fetches an exact full block only when it needs an inclusion proof.
+		if corenet.IsClientOnly {
+			return
+		}
 		time.Sleep(3 * time.Second) // wait for connections
 		blockchainMutex.RLock()
 		currentH := latestBlockHeight
@@ -1143,11 +1462,17 @@ func ShutdownBlockchain() {
 	}
 	if blockProducerClose != nil {
 		close(blockProducerClose)
+		blockProducerClose = nil
 	}
 	blockchainMutex.Lock()
 	blockchainInitialized = false
 	latestBlockHeight = -1
 	latestBlockHash = ""
 	blockSyncTopic = nil
+	globalHost = nil
+	aliasMutex.Lock()
+	confirmedAliasStore = make(map[string]AliasRecord)
+	aliasMutex.Unlock()
 	blockchainMutex.Unlock()
+	resetAliasTrustCache()
 }

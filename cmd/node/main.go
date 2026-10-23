@@ -24,6 +24,7 @@ import (
 	coreproto "github.com/nicabreon/meshsage/pkg/protocol"
 	corestore "github.com/nicabreon/meshsage/pkg/storage"
 	coretui "github.com/nicabreon/meshsage/pkg/tui"
+	"github.com/nicabreon/meshsage/pkg/turn"
 )
 
 var (
@@ -124,14 +125,32 @@ func main() {
 		Interface("args", os.Args).
 		Msg(">>> NODE STARTUP AUDIT")
 
+	// TURN REST credentials are provisioned only by explicitly configured
+	// dedicated relays. Client nodes and ordinary infrastructure nodes never
+	// load or retain the coturn shared secret.
+	if *isDedicated {
+		secretFile, hasSecret := os.LookupEnv("MESH_TURN_SECRET_FILE")
+		turnURLs, hasURLs := os.LookupEnv("MESH_TURN_URLS")
+		if hasSecret || hasURLs {
+			if _, err := turn.LoadServer(host, true, secretFile, turnURLs); err != nil {
+				logger.Fatal().Err(err).Msg("Failed to configure TURN credential service")
+			}
+			logger.Info().Msg("TURN credential service enabled")
+		} else {
+			logger.Info().Msg("TURN credential service disabled: MESH_TURN_SECRET_FILE and MESH_TURN_URLS are not configured")
+		}
+	}
+
 	// 3. Database & Storage
+	if priv != nil {
+		rawKeyBytes, err := priv.Raw()
+		if err != nil {
+			logger.Fatal().Err(err).Msg("Failed to initialize database encryption key")
+		}
+		corestore.SetDBEncryptionKey(rawKeyBytes)
+	}
 	if err := corestore.InitDatabase(*dbFile); err != nil {
 		logger.Fatal().Err(err).Msg("Failed to initialize database")
-	}
-	if priv != nil {
-		if rawKeyBytes, err := priv.Raw(); err == nil {
-			corestore.SetDBEncryptionKey(rawKeyBytes)
-		}
 	}
 
 	// Inject database check callback to networking package to break import cycle
@@ -164,6 +183,7 @@ func main() {
 	coreproto.SetupPreKeyService(host)
 	coreproto.SetupAliasService(host)
 	coreproto.SetupProfileService(host)
+	coreproto.SetupTimeService(host, *isDedicated)
 	coreproto.SetupClusterSync(ctx, host)
 	coreproto.InitializeBlockchain(ctx, host)
 
@@ -248,7 +268,7 @@ func main() {
 
 				if isInfra {
 					logger.Info().Str("peerID", remoteID.String()).Msg("IDENTIFIED INFRASTRUCTURE: Triggering Mailbox Sync Manager")
-					go coreproto.StartMailboxSync(ctx, host, remoteID, priv)
+					go coreproto.WakeMailboxSync(ctx, host, remoteID, priv)
 				} else {
 					// Proactive session warm-up disabled.
 					logger.Debug().Str("peerID", remoteID.String()).Msg("Peer is a standard node (not infrastructure)")

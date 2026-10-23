@@ -143,6 +143,7 @@ func SetupMessaging(h host.Host) {
 
 func handleStream(h host.Host, s network.Stream) {
 	defer s.Close()
+	_ = s.SetDeadline(time.Now().Add(10 * time.Second))
 	senderID := s.Conn().RemotePeer()
 
 	buf := bufio.NewReader(s)
@@ -152,6 +153,10 @@ func handleStream(h host.Host, s network.Stream) {
 		return
 	}
 
+	if length == 0 || length > MaxMessageSize {
+		_, _ = s.Write([]byte("ERROR_INVALID_SIZE\n"))
+		return
+	}
 	envelopeBytes := make([]byte, length)
 	if _, err := io.ReadFull(buf, envelopeBytes); err != nil {
 		logger.Warn().Err(err).Msg("handleStream: failed to read envelope payload")
@@ -161,8 +166,9 @@ func handleStream(h host.Host, s network.Stream) {
 	// Track incoming bytes (4-byte length prefix + envelope payload)
 	AddBytesRecv(4 + len(envelopeBytes))
 
-	ProcessSecureEnvelope(context.Background(), h, senderID, string(envelopeBytes), "")
-
-	// Kirim balik "OK\n" sebagai tanda terima (ACK)
-	_, _ = s.Write([]byte("OK\n"))
+	if ProcessSecureEnvelope(context.Background(), h, senderID, string(envelopeBytes), "") {
+		_, _ = s.Write([]byte("OK\n"))
+	} else {
+		_, _ = s.Write([]byte("ERROR_PROCESSING\n"))
+	}
 }

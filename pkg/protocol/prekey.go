@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,7 +25,13 @@ import (
 	corestore "github.com/nicabreon/meshsage/pkg/storage"
 )
 
-const PreKeyProtocolID = "/p2p-core/prekey/1.0.0"
+const (
+	PreKeyProtocolID        = "/p2p-core/prekey/1.0.0"
+	MaxPreKeyBatchKeys      = 100
+	MaxPreKeyCompressedSize = 128 * 1024
+	MaxPreKeyBatchSize      = 256 * 1024
+	MaxPreKeyResponseSize   = 4096
+)
 
 var (
 	fetchHistory      = make(map[string]int)
@@ -38,13 +45,14 @@ type PreKeyBatch struct {
 }
 
 type OneTimeKey struct {
-	KeyID     string `json:"key_id"`
-	PublicKey string `json:"public_key"`
-	Signature string `json:"signature"`
+	KeyID          string `json:"key_id"`
+	PublicKey      string `json:"public_key"`
+	Signature      string `json:"signature"`
+	OwnerPublicKey string `json:"owner_public_key,omitempty"`
 }
 
 func SetupPreKeyService(h host.Host) {
-	h.SetStreamHandler(PreKeyProtocolID, handlePreKeyStream)
+	h.SetStreamHandler(PreKeyProtocolID, func(s network.Stream) { handlePreKeyStreamWithHost(h, s) })
 
 	go func() {
 		for {
@@ -58,12 +66,17 @@ func SetupPreKeyService(h host.Host) {
 }
 
 func handlePreKeyStream(s network.Stream) {
+	handlePreKeyStreamWithHost(nil, s)
+}
+
+func handlePreKeyStreamWithHost(h host.Host, s network.Stream) {
 	peerID := s.Conn().RemotePeer().String()
 	logger.Debug().Str("peerID", peerID).Msg("Incoming pre-key stream")
 
 	defer s.Close()
+	_ = s.SetDeadline(time.Now().Add(5 * time.Second))
 	buf := bufio.NewReader(s)
-	line, err := buf.ReadString('\n')
+	line, err := readBoundedLine(buf, MaxPreKeyBatchSize+32)
 	if err != nil {
 		return
 	}
@@ -82,9 +95,9 @@ func handlePreKeyStream(s network.Stream) {
 			s.Write([]byte("ERROR: Not a relay\n"))
 			return
 		}
-		size := 0
-		fmt.Sscanf(parts[1], "%d", &size)
-		if size <= 0 {
+		size, err := strconv.Atoi(parts[1])
+		if err != nil || size <= 0 || size > MaxPreKeyCompressedSize || strconv.Itoa(size) != parts[1] {
+			s.Write([]byte("ERROR: Invalid compressed size\n"))
 			return
 		}
 		logger.Debug().Str("peerID", s.Conn().RemotePeer().String()).Msg("Received compressed pre-key UPLOAD")
@@ -96,30 +109,20 @@ func handlePreKeyStream(s network.Stream) {
 			return
 		}
 
-		zr, err := gzip.NewReader(bytes.NewReader(compressedData))
+		batch, err := decodeCompressedPreKeyBatch(compressedData)
 		if err != nil {
-			return
-		}
-		defer zr.Close()
-
-		var batch PreKeyBatch
-		if err := json.NewDecoder(zr).Decode(&batch); err != nil {
 			s.Write([]byte("ERROR: Decompression failed\n"))
 			return
 		}
 
-		if err := verifyBatchSignature(batch); err != nil {
+		if batch.OwnerID != peerID || verifyBatchSignatureWithPublicKey(batch, s.Conn().RemotePublicKey()) != nil {
 			s.Write([]byte("ERROR: Unauthorized upload\n"))
 			return
 		}
 
-		// Clear old public keys for this owner so stale pre-DB-reset keys don't linger.
-		// Safe: relay only stores public keys (private_key=NULL), client private keys are protected
-		// by DeletePublicPreKeysByOwner in the PREKEY_CLEAR cluster event handler.
-		_ = corestore.DeletePreKeysByOwner(batch.OwnerID)
-
-		for _, k := range batch.Keys {
-			corestore.SavePreKey(batch.OwnerID, k.KeyID, k.PublicKey, "", k.Signature)
+		if err := storePublicPreKeyBatch(batch, s.Conn().RemotePublicKey()); err != nil {
+			s.Write([]byte("ERROR: Storage failed\n"))
+			return
 		}
 		logger.Info().Int("count", len(batch.Keys)).Str("peerID", batch.OwnerID).Msg("Stored compressed pre-keys")
 		s.Write([]byte("OK\n"))
@@ -132,22 +135,20 @@ func handlePreKeyStream(s network.Stream) {
 		}
 		logger.Debug().Str("peerID", s.Conn().RemotePeer().String()).Msg("Received uncompressed pre-key UPLOAD")
 		var batch PreKeyBatch
-		if err := json.Unmarshal([]byte(parts[1]), &batch); err != nil {
+		if err := decodeSingleJSON([]byte(parts[1]), &batch); err != nil {
 			logger.Error().Msg("Invalid JSON upload")
 			s.Write([]byte("ERROR: Invalid JSON\n"))
 			return
 		}
 
-		if err := verifyBatchSignature(batch); err != nil {
+		if batch.OwnerID != peerID || verifyBatchSignatureWithPublicKey(batch, s.Conn().RemotePublicKey()) != nil {
 			s.Write([]byte("ERROR: Unauthorized upload\n"))
 			return
 		}
 
-		// Clear old public keys for this owner so stale pre-DB-reset keys don't linger.
-		_ = corestore.DeletePreKeysByOwner(batch.OwnerID)
-
-		for _, k := range batch.Keys {
-			corestore.SavePreKey(batch.OwnerID, k.KeyID, k.PublicKey, "", k.Signature)
+		if err := storePublicPreKeyBatch(batch, s.Conn().RemotePublicKey()); err != nil {
+			s.Write([]byte("ERROR: Storage failed\n"))
+			return
 		}
 		logger.Info().Int("count", len(batch.Keys)).Str("peerID", batch.OwnerID).Msg("Stored uncompressed pre-keys")
 		s.Write([]byte(fmt.Sprintf("OK: Stored %d keys\n", len(batch.Keys))))
@@ -193,9 +194,10 @@ func handlePreKeyStream(s network.Stream) {
 		}
 
 		resp, _ := json.Marshal(map[string]string{
-			"key_id":     keyID,
-			"public_key": pubKey,
-			"signature":  sig,
+			"key_id":           keyID,
+			"public_key":       pubKey,
+			"signature":        sig,
+			"owner_public_key": preKeyOwnerPublicKey(h, s, targetID),
 		})
 		s.Write([]byte(string(resp) + "\n"))
 		logger.Info().Str("keyID", keyID).Str("peerID", targetID).Msg("PREKEY SERVICE: Delivered pre-key to requester")
@@ -214,21 +216,42 @@ func handlePreKeyStream(s network.Stream) {
 }
 
 func verifyBatchSignature(batch PreKeyBatch) error {
-	if batch.Signature == "" {
+	return verifyBatchSignatureWithPublicKey(batch, nil)
+}
+
+func verifyBatchSignatureWithPublicKey(batch PreKeyBatch, pubKey crypto.PubKey) error {
+	if len(batch.Keys) == 0 || len(batch.Keys) > MaxPreKeyBatchKeys {
+		return fmt.Errorf("invalid prekey batch size")
+	}
+	if batch.Signature == "" || len(batch.Signature) > 2048 || len(batch.OwnerID) > 256 {
 		return fmt.Errorf("missing signature")
 	}
 	ownerID, err := peer.Decode(batch.OwnerID)
 	if err != nil {
 		return err
 	}
-	pubKey, err := ownerID.ExtractPublicKey()
-	if err != nil {
-		return err
+	if pubKey == nil {
+		pubKey, err = ownerID.ExtractPublicKey()
+		if err != nil {
+			return err
+		}
+	}
+	derivedOwner, err := peer.IDFromPublicKey(pubKey)
+	if err != nil || derivedOwner != ownerID {
+		return fmt.Errorf("prekey batch public key does not match owner identity")
 	}
 
 	var buf bytes.Buffer
 	buf.WriteString(batch.OwnerID)
+	seen := make(map[string]bool, len(batch.Keys))
 	for _, k := range batch.Keys {
+		if seen[k.KeyID] {
+			return fmt.Errorf("duplicate prekey ID")
+		}
+		seen[k.KeyID] = true
+		if err := verifyPreKey(pubKey, k); err != nil {
+			return err
+		}
 		buf.WriteString(k.KeyID)
 		buf.WriteString(k.PublicKey)
 	}
@@ -245,9 +268,119 @@ func verifyBatchSignature(batch PreKeyBatch) error {
 	return nil
 }
 
+func verifyPreKey(ownerPub crypto.PubKey, key OneTimeKey) error {
+	if ownerPub == nil || key.KeyID == "" || len(key.KeyID) > 128 {
+		return fmt.Errorf("invalid prekey owner or ID")
+	}
+	for _, c := range key.KeyID {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return fmt.Errorf("invalid prekey ID")
+		}
+	}
+	if len(key.PublicKey) != base64.StdEncoding.EncodedLen(32) {
+		return fmt.Errorf("invalid prekey public key length")
+	}
+	pubBytes, err := base64.StdEncoding.Strict().DecodeString(key.PublicKey)
+	if err != nil {
+		return fmt.Errorf("invalid prekey encoding: %w", err)
+	}
+	if err := corecrypto.ValidateX25519PublicKey(pubBytes); err != nil {
+		return err
+	}
+	if key.Signature == "" || len(key.Signature) > 2048 {
+		return fmt.Errorf("missing or oversized prekey signature")
+	}
+	sigBytes, err := base64.StdEncoding.Strict().DecodeString(key.Signature)
+	if err != nil {
+		return fmt.Errorf("invalid prekey signature encoding: %w", err)
+	}
+	valid, err := ownerPub.Verify(pubBytes, sigBytes)
+	if err != nil || !valid {
+		return fmt.Errorf("prekey signature does not match recipient identity")
+	}
+	return nil
+}
+
+func decodeCompressedPreKeyBatch(compressed []byte) (PreKeyBatch, error) {
+	var batch PreKeyBatch
+	if len(compressed) == 0 || len(compressed) > MaxPreKeyCompressedSize {
+		return batch, fmt.Errorf("invalid compressed batch size")
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		return batch, err
+	}
+	defer zr.Close()
+	data, err := io.ReadAll(io.LimitReader(zr, MaxPreKeyBatchSize+1))
+	if err != nil {
+		return batch, err
+	}
+	if len(data) > MaxPreKeyBatchSize {
+		return batch, fmt.Errorf("decompressed prekey batch exceeds maximum size")
+	}
+	if err := decodeSingleJSON(data, &batch); err != nil {
+		return batch, err
+	}
+	return batch, nil
+}
+
+func preKeyOwnerPublicKey(h host.Host, s network.Stream, ownerID string) string {
+	var pub crypto.PubKey
+	if h != nil && ownerID == h.ID().String() {
+		pub = h.Peerstore().PubKey(h.ID())
+	} else if ownerID == s.Conn().RemotePeer().String() {
+		pub = s.Conn().RemotePublicKey()
+	}
+	if pub != nil {
+		if data, err := crypto.MarshalPublicKey(pub); err == nil {
+			return base64.StdEncoding.EncodeToString(data)
+		}
+	}
+	publicKey, _ := corestore.LoadPreKeyOwnerPublicKey(ownerID)
+	return publicKey
+}
+
+func storePublicPreKeyBatch(batch PreKeyBatch, ownerKeys ...crypto.PubKey) error {
+	if len(ownerKeys) > 0 && ownerKeys[0] != nil {
+		ownerID, err := peer.Decode(batch.OwnerID)
+		if err != nil {
+			return fmt.Errorf("invalid prekey owner identity: %w", err)
+		}
+		derivedID, err := peer.IDFromPublicKey(ownerKeys[0])
+		if err != nil || derivedID != ownerID {
+			return fmt.Errorf("prekey owner public key does not match owner identity")
+		}
+		if err := verifyBatchSignatureWithPublicKey(batch, ownerKeys[0]); err != nil {
+			return err
+		}
+		pubBytes, err := crypto.MarshalPublicKey(ownerKeys[0])
+		if err != nil {
+			return err
+		}
+		if err := corestore.SavePreKeyOwnerPublicKey(batch.OwnerID, base64.StdEncoding.EncodeToString(pubBytes)); err != nil {
+			return err
+		}
+	}
+	keys := make([]corestore.PublicPreKey, 0, len(batch.Keys))
+	for _, key := range batch.Keys {
+		keys = append(keys, corestore.PublicPreKey{KeyID: key.KeyID, PublicKey: key.PublicKey, Signature: key.Signature})
+	}
+	return corestore.SavePublicPreKeyBatch(batch.OwnerID, keys)
+}
+
 func UploadPreKeys(ctx context.Context, h host.Host, relayID peer.ID, batch PreKeyBatch) error {
+	if h == nil || batch.OwnerID != h.ID().String() {
+		return fmt.Errorf("prekey upload owner does not match local identity")
+	}
+	if err := verifyBatchSignatureWithPublicKey(batch, h.Peerstore().PubKey(h.ID())); err != nil {
+		return err
+	}
+	jsonBatch, err := json.Marshal(batch)
+	if err != nil || len(jsonBatch) > MaxPreKeyBatchSize {
+		return fmt.Errorf("invalid prekey upload size or encoding")
+	}
 	dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	s, err := h.NewStream(dialCtx, relayID, PreKeyProtocolID)
+	s, err := openMeshsageStream(dialCtx, h, relayID, PreKeyProtocolID)
 	cancel()
 	if err != nil {
 		return err
@@ -255,24 +388,46 @@ func UploadPreKeys(ctx context.Context, h host.Host, relayID peer.ID, batch PreK
 	defer s.Close()
 
 	_ = s.SetWriteDeadline(time.Now().Add(2 * time.Second))
-	jsonBatch, _ := json.Marshal(batch)
 	var buf bytes.Buffer
 	zw := gzip.NewWriter(&buf)
-	zw.Write(jsonBatch)
-	zw.Close()
+	if _, err := zw.Write(jsonBatch); err != nil {
+		return err
+	}
+	if err := zw.Close(); err != nil {
+		return err
+	}
 	compressedData := buf.Bytes()
+	if len(compressedData) > MaxPreKeyCompressedSize {
+		return fmt.Errorf("compressed prekey batch exceeds maximum size")
+	}
 
 	_, err = s.Write([]byte(fmt.Sprintf("UPLOAD_GZIP %d\n", len(compressedData))))
 	if err != nil {
 		return err
 	}
 	_, err = s.Write(compressedData)
-	return err
+	if err != nil {
+		return err
+	}
+	_ = s.SetReadDeadline(time.Now().Add(2 * time.Second))
+	resp, err := readBoundedLine(bufio.NewReader(s), MaxPreKeyResponseSize)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(resp) != "OK" && !strings.HasPrefix(resp, "OK:") {
+		return fmt.Errorf("prekey upload rejected: %s", strings.TrimSpace(resp))
+	}
+	return nil
 }
 
 func FetchPreKey(ctx context.Context, h host.Host, relayID peer.ID, targetID string) (string, string, string, error) {
+	target, err := peer.Decode(targetID)
+	if err != nil {
+		return "", "", "", fmt.Errorf("invalid prekey recipient: %w", err)
+	}
+	ownerPub, ownerErr := senderPublicKey(h, target)
 	dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	s, err := h.NewStream(dialCtx, relayID, PreKeyProtocolID)
+	s, err := openMeshsageStream(dialCtx, h, relayID, PreKeyProtocolID)
 	cancel()
 	if err != nil {
 		return "", "", "", err
@@ -287,7 +442,7 @@ func FetchPreKey(ctx context.Context, h host.Host, relayID peer.ID, targetID str
 
 	_ = s.SetReadDeadline(time.Now().Add(2 * time.Second))
 	buf := bufio.NewReader(s)
-	resp, err := buf.ReadString('\n')
+	resp, err := readBoundedLine(buf, MaxPreKeyResponseSize)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -298,21 +453,54 @@ func FetchPreKey(ctx context.Context, h host.Host, relayID peer.ID, targetID str
 		return "", "", "", fmt.Errorf("%s", resp)
 	}
 
-	var data map[string]string
-	if err := json.Unmarshal([]byte(resp), &data); err != nil {
+	var data OneTimeKey
+	if err := decodeSingleJSON([]byte(resp), &data); err != nil {
 		return "", "", "", err
 	}
-	return data["key_id"], data["public_key"], data["signature"], nil
+	if data.OwnerPublicKey != "" {
+		if len(data.OwnerPublicKey) > MaxPreKeyResponseSize {
+			return "", "", "", fmt.Errorf("oversized prekey owner public key")
+		}
+		encodedPub, err := base64.StdEncoding.Strict().DecodeString(data.OwnerPublicKey)
+		if err != nil {
+			return "", "", "", err
+		}
+		providedPub, err := crypto.UnmarshalPublicKey(encodedPub)
+		if err != nil {
+			return "", "", "", err
+		}
+		providedID, err := peer.IDFromPublicKey(providedPub)
+		if err != nil || providedID != target {
+			return "", "", "", fmt.Errorf("prekey owner public key does not match recipient identity")
+		}
+		ownerPub = providedPub
+	} else if ownerErr != nil {
+		return "", "", "", ownerErr
+	}
+	if err := verifyPreKey(ownerPub, data); err != nil {
+		return "", "", "", err
+	}
+	return data.KeyID, data.PublicKey, data.Signature, nil
 }
 
 func AutoRefillPreKeys(ctx context.Context, h host.Host, relayID peer.ID, privKey crypto.PrivKey) error {
+	_, err := checkAndRefillPreKeys(ctx, h, relayID, privKey)
+	return err
+}
+
+// checkAndRefillPreKeys reports whether both local and relay stock are healthy
+// after the check. AutoRefillPreKeys retains its public error-only contract.
+func checkAndRefillPreKeys(ctx context.Context, h host.Host, relayID peer.ID, privKey crypto.PrivKey) (bool, error) {
+	if h == nil || ctx == nil || privKey == nil {
+		return false, fmt.Errorf("missing host, context, or private key")
+	}
 	if relayID == h.ID() {
-		return nil
+		return true, nil
 	}
 
 	protos, err := h.Peerstore().GetProtocols(relayID)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	isInfra := false
@@ -323,38 +511,40 @@ func AutoRefillPreKeys(ctx context.Context, h host.Host, relayID peer.ID, privKe
 		}
 	}
 	if !isInfra {
-		return nil
+		return true, nil
 	}
 
 	dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	s, err := h.NewStream(dialCtx, relayID, PreKeyProtocolID)
+	s, err := openMeshsageStream(dialCtx, h, relayID, PreKeyProtocolID)
 	cancel()
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	_ = s.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	_, err = s.Write([]byte(fmt.Sprintf("COUNT %s\n", h.ID().String())))
 	if err != nil {
 		s.Reset()
-		return err
+		return false, err
 	}
 
 	_ = s.SetReadDeadline(time.Now().Add(2 * time.Second))
 	buf := bufio.NewReader(s)
-	resp, err := buf.ReadString('\n')
+	resp, err := readBoundedLine(buf, MaxPreKeyResponseSize)
 	s.Close()
 
 	if err != nil {
-		return err
+		return false, err
 	}
-	count := 0
-	fmt.Sscanf(strings.TrimSpace(resp), "%d", &count)
+	count, err := strconv.Atoi(strings.TrimSpace(resp))
+	if err != nil || count < 0 {
+		return false, fmt.Errorf("invalid prekey count response")
+	}
 
 	localCount := corestore.GetPreKeyCount(h.ID().String())
 	// Only refill if relay stock or local stock is low — never wipe existing keys on startup
 	if localCount >= 10 && count >= 10 {
-		return nil
+		return true, nil
 	}
 
 	logger.Info().Int("relay_count", count).Int("local_count", localCount).Str("peerID", relayID.String()).Msg("Pre-keys stock low, refilling without clearing existing keys")
@@ -374,11 +564,17 @@ func AutoRefillPreKeys(ctx context.Context, h host.Host, relayID peer.ID, privKe
 	sigBuf.WriteString(batch.OwnerID)
 
 	for i := 0; i < 10; i++ {
-		priv, pub, _ := corecrypto.GenerateEphemeralKeypair()
+		priv, pub, err := corecrypto.GenerateEphemeralKeypair()
+		if err != nil {
+			return false, err
+		}
 		pubB64 := base64.StdEncoding.EncodeToString(pub)
 		privB64 := base64.StdEncoding.EncodeToString(priv)
 
-		sig, _ := corecrypto.Sign(privKey, pub)
+		sig, err := corecrypto.Sign(privKey, pub)
+		if err != nil {
+			return false, err
+		}
 		sigB64 := base64.StdEncoding.EncodeToString(sig)
 		keyID := fmt.Sprintf("%x", sha256.Sum256(pub))[:12]
 
@@ -393,17 +589,24 @@ func AutoRefillPreKeys(ctx context.Context, h host.Host, relayID peer.ID, privKe
 		sigBuf.WriteString(pubB64)
 	}
 
-	batchSig, _ := privKey.Sign(sigBuf.Bytes())
+	batchSig, err := privKey.Sign(sigBuf.Bytes())
+	if err != nil {
+		return false, err
+	}
 	batch.Signature = base64.StdEncoding.EncodeToString(batchSig)
 
+	// Retain the private keys before publishing their public halves. A relay can
+	// issue a key as soon as the upload is committed, before its ACK reaches us.
+	for _, gk := range generatedKeys {
+		if err := corestore.SavePreKey(h.ID().String(), gk.keyID, gk.pubB64, gk.privB64, gk.sigB64); err != nil {
+			return false, err
+		}
+	}
 	err = UploadPreKeys(ctx, h, relayID, batch)
 	if err == nil {
-		for _, gk := range generatedKeys {
-			corestore.SavePreKey(h.ID().String(), gk.keyID, gk.pubB64, gk.privB64, gk.sigB64)
-		}
 		logger.Info().Str("peerID", relayID.String()).Msg("Refilled 10 pre-keys successfully")
 	} else {
 		logger.Error().Err(err).Str("peerID", relayID.String()).Msg("Failed to upload refilled pre-keys to relay")
 	}
-	return err
+	return err == nil, err
 }

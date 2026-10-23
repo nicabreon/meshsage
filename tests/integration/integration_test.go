@@ -186,17 +186,27 @@ func TestMailboxRateLimiter(t *testing.T) {
 	_, err = s2.Write([]byte(cmd2))
 	require.NoError(t, err)
 
-	// Baca response dari request kedua — harus terkena rate limit
-	reader := bufio.NewReader(s2)
-	resp, err := reader.ReadString('\n')
+	// Independent streams may be scheduled in either order. Exactly one must
+	// be rate limited; do not assume that the second write is handled second.
+	_ = s1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_ = s2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	resp1, err := bufio.NewReader(s1).ReadString('\n')
 	require.NoError(t, err)
-
-	assert.True(t, strings.Contains(resp, "ERROR_RATE_LIMIT_EXCEEDED"),
-		"FETCH kedua yang sangat cepat harus ditolak dengan ERROR_RATE_LIMIT_EXCEEDED")
+	resp2, err := bufio.NewReader(s2).ReadString('\n')
+	require.NoError(t, err)
+	limited := 0
+	for _, resp := range []string{resp1, resp2} {
+		if strings.Contains(resp, "ERROR_RATE_LIMIT_EXCEEDED") {
+			limited++
+		} else {
+			require.Equal(t, "DONE\n", resp)
+		}
+	}
+	require.Equal(t, 1, limited)
 }
 
 func TestEndToEndMailboxAndSessionExpiration(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	// Gunakan file DB fisik sementara untuk simulasi E2E yang lebih realistis
@@ -245,7 +255,6 @@ func TestEndToEndMailboxAndSessionExpiration(t *testing.T) {
 
 	// Registrasi 3 PreKeys Bob di Relay agar Alice bisa handshake X3DH secara offline multiple times
 	bobPrivKey := hBob.Peerstore().PrivKey(hBob.ID())
-	bobKeys := make(map[string][]byte) // keyID -> privateKeyBytes
 
 	for i := 1; i <= 3; i++ {
 		bobPreKeyID := fmt.Sprintf("bob-prekey-%d", i)
@@ -253,8 +262,6 @@ func TestEndToEndMailboxAndSessionExpiration(t *testing.T) {
 		require.NoError(t, errKey)
 		bobPreKeySig, errKey := bobPrivKey.Sign(bobPreKeyPub)
 		require.NoError(t, errKey)
-
-		bobKeys[bobPreKeyID] = bobPreKeyPriv
 
 		errKey = corestore.SavePreKey(hBob.ID().String(), bobPreKeyID,
 			base64.StdEncoding.EncodeToString(bobPreKeyPub), base64.StdEncoding.EncodeToString(bobPreKeyPriv),
@@ -294,16 +301,6 @@ func TestEndToEndMailboxAndSessionExpiration(t *testing.T) {
 	envelope, err := protocol.PrepareSecureEnvelope(ctx, hAlice, alicePrivKey, hBob.ID(), msg1Bytes)
 	require.NoError(t, err)
 
-	// Workaround: Re-insert Bob's pre-keys to the shared DB since they were deleted by Alice's fetch.
-	// In production, Bob retains these private keys in his own private DB.
-	for keyID, privBytes := range bobKeys {
-		pubBytes, _ := corecrypto.DerivePublicKey(privBytes)
-		sigBytes, _ := bobPrivKey.Sign(pubBytes)
-		_ = corestore.SavePreKey(hBob.ID().String(), keyID,
-			base64.StdEncoding.EncodeToString(pubBytes), base64.StdEncoding.EncodeToString(privBytes),
-			base64.StdEncoding.EncodeToString(sigBytes))
-	}
-
 	sigWrapped, errSig := protocol.WrapEnvelopeWithSignature(alicePrivKey, envelope)
 	require.NoError(t, errSig)
 	encodedEnvelope := base64.StdEncoding.EncodeToString([]byte(sigWrapped))
@@ -315,10 +312,15 @@ func TestEndToEndMailboxAndSessionExpiration(t *testing.T) {
 	require.NoError(t, err)
 
 	// 4. Bob "online" dan melakukan fetch dari Relay
-	messageReceived := make(chan string, 10)
+	messageReceived := make(chan protocol.MessageEvent, 32)
+	oldCallback := protocol.MessageCallback
+	t.Cleanup(func() { protocol.MessageCallback = oldCallback })
 	protocol.MessageCallback = func(event protocol.MessageEvent) {
 		if event.Sender == hAlice.ID().String() {
-			messageReceived <- event.Content
+			select {
+			case messageReceived <- event:
+			default:
+			}
 		}
 	}
 
@@ -328,12 +330,53 @@ func TestEndToEndMailboxAndSessionExpiration(t *testing.T) {
 
 	protocol.FetchMailboxMessages(ctx, hBob, hRelay.ID(), bobPrivKey)
 
-	select {
-	case msg := <-messageReceived:
-		assert.Contains(t, msg, "Halo Bob", "Bob harus sukses mengunduh dan mendekripsi pesan offline")
-	case <-time.After(3 * time.Second):
-		t.Fatal("Timeout: Bob gagal menerima pesan offline")
+	var msg1Event protocol.MessageEvent
+	msg1Deadline := time.Now().Add(5 * time.Second)
+	for msg1Event.MsgID != msg1.ID && time.Now().Before(msg1Deadline) {
+		protocol.ResetMailboxRateLimiter()
+		protocol.FetchMailboxMessages(ctx, hBob, hRelay.ID(), bobPrivKey)
+		for {
+			select {
+			case event := <-messageReceived:
+				if event.MsgID == msg1.ID {
+					msg1Event = event
+				}
+			default:
+				goto drainedInitialEvents
+			}
+		}
+	drainedInitialEvents:
+		if msg1Event.MsgID != msg1.ID {
+			select {
+			case <-ctx.Done():
+				t.Fatal("context expired waiting for the initial offline message")
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
 	}
+	require.Equal(t, msg1.ID, msg1Event.MsgID, "Bob should receive the initial offline message")
+	assert.Contains(t, msg1Event.Content, "Halo Bob", "Bob harus sukses mengunduh dan mendekripsi pesan offline")
+
+	// Bob's X3DH ACK is asynchronous and stored in Alice's mailbox. Wait until
+	// Alice has processed it before deleting Bob's session, so expiration starts
+	// from a settled bidirectional session.
+	ackDeadline := time.Now().Add(8 * time.Second)
+	ackProcessed := false
+	for time.Now().Before(ackDeadline) {
+		protocol.ResetMailboxRateLimiter()
+		protocol.FetchMailboxMessages(ctx, hAlice, hRelay.ID(), alicePrivKey)
+		aliceSession, loadErr := corestore.LoadSessionState(hBob.ID().String())
+		if loadErr == nil && aliceSession.M > 0 {
+			ackProcessed = true
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("context expired waiting for the initial X3DH ACK")
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	require.True(t, ackProcessed, "Alice should process Bob's initial X3DH ACK before session expiration")
 
 	// 5. Uji Skenario Sesi Expired / Korup
 	// Hapus sesi Bob secara sengaja untuk mensimulasikan korupsi sesi
@@ -341,71 +384,70 @@ func TestEndToEndMailboxAndSessionExpiration(t *testing.T) {
 	require.NoError(t, err)
 	_ = corestore.ClearSkippedKeys(hAlice.ID().String())
 
-	// Reset rateLimitMap & processed map sebelum Alice mempersiapkan envelope2
+	// Reset mailbox rate limiting before Alice sends the next message.
 	protocol.ResetMailboxRateLimiter()
-	protocol.ResetProcessedMailboxMessages()
 
-	// Alice mengirim pesan berikutnya ke Bob
+	// Alice sends through SendMessage so the failed envelope is retained in
+	// the per-peer retry buffer for authenticated recovery.
 	msg2 := protocol.MessageEnvelope{
-		ID:        "msg2-id",
-		Type:      protocol.MsgTypeText,
-		Content:   "Bob, apakah kamu masih di sana?",
-		Timestamp: time.Now().UnixNano(),
+		Content: "Bob, apakah kamu masih di sana?",
 	}
-	msg2Bytes, err := json.Marshal(msg2)
+	msg2ID, err := protocol.SendMessage(ctx, hAlice, alicePrivKey, hBob.ID(), msg2.Content)
 	require.NoError(t, err)
+	require.NotEmpty(t, msg2ID)
 
-	envelope2, err := protocol.PrepareSecureEnvelope(ctx, hAlice, alicePrivKey, hBob.ID(), msg2Bytes)
-	require.NoError(t, err)
-
-	sigWrapped2, errSig2 := protocol.WrapEnvelopeWithSignature(alicePrivKey, envelope2)
-	require.NoError(t, errSig2)
-	encodedEnvelope2 := base64.StdEncoding.EncodeToString([]byte(sigWrapped2))
-
-	// Kirim pesan lewat Mailbox lagi
-	err = protocol.StoreOfflineMessage(ctx, hAlice, hBob.ID(), base64.StdEncoding.EncodeToString(pubKeyBytes), encodedEnvelope2)
-	require.NoError(t, err)
-
-	// Bob fetch pesan baru. Decryption Bob akan gagal karena sesi dihapus.
-	// Bob otomatis mengirim REQUEST_X3DH ke Alice untuk re-handshake.
-	protocol.ResetMailboxRateLimiter()
-	protocol.ResetProcessedMailboxMessages()
-	protocol.FetchMailboxMessages(ctx, hBob, hRelay.ID(), bobPrivKey)
-
-	// Beri jeda kecil agar Bob menyimpan REQUEST_X3DH di mailbox Alice
-	time.Sleep(500 * time.Millisecond)
-
-	// Re-insert Bob's pre-keys to the shared DB again so Alice can fetch them during background re-handshake
-	for keyID, privBytes := range bobKeys {
-		pubBytes, _ := corecrypto.DerivePublicKey(privBytes)
-		sigBytes, _ := bobPrivKey.Sign(pubBytes)
-		_ = corestore.SavePreKey(hBob.ID().String(), keyID,
-			base64.StdEncoding.EncodeToString(pubBytes), base64.StdEncoding.EncodeToString(privBytes),
-			base64.StdEncoding.EncodeToString(sigBytes))
+	// Poll both mailboxes until recovery delivers the actual signed SendMessage
+	// envelope. The bounded polling covers the asynchronous REQUEST_X3DH,
+	// re-handshake, ACK, and buffered-message retry without relying on sleeps.
+	var recoveredEvents []protocol.MessageEvent
+	recoveryDeadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(recoveryDeadline) && len(recoveredEvents) == 0 {
+		protocol.ResetMailboxRateLimiter()
+		protocol.FetchMailboxMessages(ctx, hAlice, hRelay.ID(), alicePrivKey)
+		protocol.ResetMailboxRateLimiter()
+		protocol.FetchMailboxMessages(ctx, hBob, hRelay.ID(), bobPrivKey)
+		for {
+			select {
+			case event := <-messageReceived:
+				if event.MsgID == msg2ID {
+					recoveredEvents = append(recoveredEvents, event)
+				}
+			default:
+				goto drainedRecoveryEvents
+			}
+		}
+	drainedRecoveryEvents:
+		if len(recoveredEvents) == 0 {
+			select {
+			case <-ctx.Done():
+				t.Fatal("context expired while polling for the recovered message")
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
 	}
+	require.Len(t, recoveredEvents, 1, "the retried message should be delivered once")
+	assert.Equal(t, msg2ID, recoveredEvents[0].MsgID)
+	assert.Equal(t, msg2.Content, recoveredEvents[0].Content, "recovered content should pass message authentication")
+	assert.Equal(t, hAlice.ID().String(), recoveredEvents[0].Sender)
 
-	// 6. Alice online dan fetch mailbox-nya sendiri untuk menerima REQUEST_X3DH dari Bob
+	// Fetch both mailboxes again to prove replay does not invoke the callback or
+	// persist a duplicate message.
 	protocol.ResetMailboxRateLimiter()
-	protocol.ResetProcessedMailboxMessages()
 	protocol.FetchMailboxMessages(ctx, hAlice, hRelay.ID(), alicePrivKey)
-
-	// Beri waktu bagi proses background REQUEST_X3DH dan re-handshake
-	// Alice akan merespon dengan sendHandshakeAck (menyimpan ACK & retried message di mailbox Bob)
-	time.Sleep(3 * time.Second)
-
-	// 7. Bob online lagi dan fetch mailbox-nya untuk memproses re-handshake ACK & pesan yang di-retry
 	protocol.ResetMailboxRateLimiter()
-	protocol.ResetProcessedMailboxMessages()
 	protocol.FetchMailboxMessages(ctx, hBob, hRelay.ID(), bobPrivKey)
-
-	// Setelah re-handshake selesai, Alice otomatis mengirim ulang pesan yang tertunda.
-	// Kita periksa apakah pesan baru berhasil didekripsi oleh Bob.
-	select {
-	case msg := <-messageReceived:
-		assert.Contains(t, msg, "apakah kamu masih di sana", "Pesan harus sukses didekripsi setelah re-handshake X3DH selesai")
-	case <-time.After(5 * time.Second):
-		t.Fatal("Timeout: Sesi re-handshake X3DH gagal memulihkan enkripsi")
+	for {
+		select {
+		case event := <-messageReceived:
+			require.NotEqual(t, msg2ID, event.MsgID, "replaying the recovered envelope must not deliver it twice")
+		default:
+			goto drainedFinalEvents
+		}
 	}
+drainedFinalEvents:
+	var persistedCount int
+	require.NoError(t, corestore.DB.QueryRow(`SELECT COUNT(*) FROM messages WHERE msg_id = ?`, msg2ID).Scan(&persistedCount))
+	require.Equal(t, 1, persistedCount, "the recovered message should be persisted exactly once")
 }
 
 func TestMailboxMessageSizeLimit(t *testing.T) {
@@ -454,17 +496,31 @@ func TestMailboxMessageSizeLimit(t *testing.T) {
 
 	// Wrap large message with signature
 	sigWrapped, errSig := protocol.WrapEnvelopeWithSignature(alicePrivKey, largeMessage)
+	require.Error(t, errSig, "client must reject oversized payloads before transport")
+	// Construct the rejected wire input directly to exercise relay validation too.
+	largeSignature, errSig := alicePrivKey.Sign([]byte(largeMessage))
 	require.NoError(t, errSig)
+	largeEnvelope, errSig := json.Marshal(protocol.SignedMailboxEnvelope{Payload: largeMessage, Signature: base64.StdEncoding.EncodeToString(largeSignature)})
+	require.NoError(t, errSig)
+	sigWrapped = string(largeEnvelope)
 	encodedPayload := base64.StdEncoding.EncodeToString([]byte(sigWrapped))
 
 	coord := protocol.GetMailboxCoordinate(hClient.ID())
 	cmd := fmt.Sprintf("STORE large-msg-hash %s %s %s\n", coord, senderPubkey, encodedPayload)
 
-	_, err = s.Write([]byte(cmd))
-	require.NoError(t, err)
+	// Read the rejection while writing: the relay can reject a bounded prefix
+	// before the entire oversized upload fits in the stream flow-control window.
+	_ = s.SetDeadline(time.Now().Add(3 * time.Second))
+	writeDone := make(chan error, 1)
+	go func() {
+		_, writeErr := s.Write([]byte(cmd))
+		writeDone <- writeErr
+	}()
 
 	reader := bufio.NewReader(s)
 	resp, err := reader.ReadString('\n')
+	_ = s.Reset()
+	<-writeDone
 	require.NoError(t, err)
 
 	assert.True(t, strings.Contains(resp, "ERROR_TOO_LARGE"), "Pesan di atas 1MB harus ditolak dengan ERROR_TOO_LARGE")

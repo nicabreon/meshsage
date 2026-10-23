@@ -42,11 +42,75 @@ func SaveMessage(senderID, recipientID, content, msgID, msgHash, msgType, status
 	timestampStr := t.UTC().Format("2006-01-02 15:04:05")
 
 	query := `INSERT INTO messages (sender_id, recipient_id, content, msg_id, msg_hash, msg_type, status, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-	_, err := DB.Exec(query, senderID, recipientID, content, msgID, msgHash, msgType, status, timestampStr)
+	args := []any{senderID, recipientID, content, msgID, msgHash, msgType, status, timestampStr}
+	if msgID != "" {
+		// A single write statement makes retries idempotent even when multiple
+		// handlers race. Legacy messages without an ID still append normally.
+		query = `INSERT INTO messages (sender_id, recipient_id, content, msg_id, msg_hash, msg_type, status, timestamp)
+			SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
+				SELECT 1 FROM messages WHERE sender_id = ? AND recipient_id = ? AND msg_id = ?
+			)`
+		args = append(args, senderID, recipientID, msgID)
+	}
+	_, err := DB.Exec(query, args...)
 	if err != nil {
 		return fmt.Errorf("failed to insert message: %w", err)
 	}
 	return nil
+}
+
+// SaveOutgoingMessage persists the current state of a local send attempt. A
+// retry keeps its identity and timestamp while updating the existing row.
+func SaveOutgoingMessage(senderID, recipientID, content, msgID, msgHash, msgType, status string) error {
+	if msgID == "" {
+		return SaveMessage(senderID, recipientID, content, msgID, msgHash, msgType, status, 0)
+	}
+	if DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	if status == "" {
+		status = "sent"
+	}
+	tx, err := DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec(`INSERT INTO messages (sender_id, recipient_id, content, msg_id, msg_hash, msg_type, status, timestamp)
+		SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
+			SELECT 1 FROM messages WHERE sender_id = ? AND recipient_id = ? AND msg_id = ?
+		)`, senderID, recipientID, content, msgID, msgHash, msgType, status,
+		time.Now().UTC().Format("2006-01-02 15:04:05"), senderID, recipientID, msgID)
+	if err != nil {
+		return fmt.Errorf("failed to save outgoing message: %w", err)
+	}
+	// A receipt can arrive before Dart saves the send result. Preserve that
+	// stronger status instead of reverting a delivered/read message to sent.
+	_, err = tx.Exec(`UPDATE messages SET content = ?, msg_hash = ?, msg_type = ?, status = CASE
+		WHEN status = 'read' THEN status
+		WHEN status = 'delivered' AND ? != 'read' THEN status
+		ELSE ? END
+		WHERE sender_id = ? AND recipient_id = ? AND msg_id = ?`,
+		content, msgHash, msgType, status, status, senderID, recipientID, msgID)
+	if err != nil {
+		return fmt.Errorf("failed to update outgoing message: %w", err)
+	}
+	return tx.Commit()
+}
+
+// EnsureOutgoingGroupMessageIDs upgrades blank IDs from older clients in place,
+// so retrying a persisted failed message updates that same history row.
+func EnsureOutgoingGroupMessageIDs(localPeerID string) error {
+	if DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	if localPeerID == "" {
+		return fmt.Errorf("local peer identity unavailable")
+	}
+	_, err := DB.Exec(`UPDATE messages SET msg_id = 'gr-legacy-' || id,
+		msg_hash = CASE WHEN COALESCE(msg_hash, '') = '' THEN 'gr-legacy-' || id ELSE msg_hash END
+		WHERE sender_id = ? AND msg_type = 'group' AND COALESCE(msg_id, '') = ''`, localPeerID)
+	return err
 }
 
 // GetMessageByHash retrieves a message by its hash.
@@ -80,8 +144,8 @@ func MarkChatAsRead(myID, targetID string, isGroup bool) error {
 	}
 	var err error
 	if isGroup {
-		query := `UPDATE messages SET status = 'read' WHERE recipient_id = ? AND status != 'read'`
-		_, err = DB.Exec(query, targetID)
+		query := `UPDATE messages SET status = 'read' WHERE recipient_id = ? AND sender_id != ? AND status != 'read'`
+		_, err = DB.Exec(query, targetID, myID)
 	} else {
 		query := `UPDATE messages SET status = 'read' WHERE sender_id = ? AND recipient_id = ? AND status != 'read'`
 		_, err = DB.Exec(query, targetID, myID)
@@ -145,7 +209,7 @@ func GetChatMessages(myID, targetID string, isGroup bool, limit, offset int) ([]
 		}
 		results = append(results, r)
 	}
-	return results, nil
+	return results, rows.Err()
 }
 
 // GetChatMetadataList retrieves metadata about all active chat rooms.
@@ -174,7 +238,7 @@ func GetChatMetadataList(myID string) ([]ChatMetadata, error) {
 	                AND content NOT LIKE '{"type":"offer"%'
 	                AND content NOT LIKE '{"type":"answer"%'
 	                AND content NOT LIKE '{"type":"candidate"%'`
-	
+
 	rows, err := DB.Query(roomQuery, myID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query rooms: %w", err)
@@ -196,6 +260,13 @@ func GetChatMetadataList(myID string) ([]ChatMetadata, error) {
 		if r.id != "" {
 			rooms = append(rooms, r)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Release the single database connection before querying each room.
+	if err := rows.Close(); err != nil {
+		return nil, err
 	}
 
 	var metadataList []ChatMetadata

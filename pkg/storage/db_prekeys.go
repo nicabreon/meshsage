@@ -1,9 +1,54 @@
 package storage
 
-import "fmt"
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+)
+
+const savePreKeyQuery = `INSERT INTO prekeys (owner_id, key_id, public_key, private_key, signature)
+	VALUES (?, ?, ?, ?, ?) ON CONFLICT(key_id) DO UPDATE SET
+	owner_id = excluded.owner_id, public_key = excluded.public_key,
+	private_key = excluded.private_key, signature = excluded.signature
+	WHERE prekeys.owner_id = excluded.owner_id
+	AND (prekeys.private_key IS NULL OR prekeys.private_key = '' OR excluded.private_key != '')`
+
+var ErrPreKeyOwnerConflict = errors.New("prekey ID belongs to another owner")
+
+// PublicPreKey is the public portion of a signed prekey upload.
+type PublicPreKey struct {
+	KeyID     string
+	PublicKey string
+	Signature string
+}
+
+// SavePublicPreKeyBatch replaces an owner's relay cache atomically while
+// preserving local private prekeys, including their public-consumption state.
+func SavePublicPreKeyBatch(ownerID string, keys []PublicPreKey) error {
+	if DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	tx, err := DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("DELETE FROM prekeys WHERE owner_id = ? AND (private_key IS NULL OR private_key = '')", ownerID); err != nil {
+		return err
+	}
+	for _, key := range keys {
+		if err := savePreKeyTx(tx, ownerID, key.KeyID, key.PublicKey, "", key.Signature); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
 
 // SavePreKey stores a signed one-time public key in the relay or local DB.
 func SavePreKey(ownerID, keyID, pubKey, privKey, sig string) error {
+	if DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
 	var valToSave string
 	var err error
 	if privKey != "" {
@@ -12,8 +57,27 @@ func SavePreKey(ownerID, keyID, pubKey, privKey, sig string) error {
 			return err
 		}
 	}
-	_, err = DB.Exec("INSERT OR REPLACE INTO prekeys (owner_id, key_id, public_key, private_key, signature) VALUES (?, ?, ?, ?, ?)",
-		ownerID, keyID, pubKey, valToSave, sig)
+	tx, err := DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := savePreKeyTx(tx, ownerID, keyID, pubKey, valToSave, sig); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func savePreKeyTx(tx *sql.Tx, ownerID, keyID, pubKey, storedPrivateKey, sig string) error {
+	var existingOwner string
+	err := tx.QueryRow("SELECT owner_id FROM prekeys WHERE key_id = ?", keyID).Scan(&existingOwner)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err == nil && existingOwner != ownerID {
+		return ErrPreKeyOwnerConflict
+	}
+	_, err = tx.Exec(savePreKeyQuery, ownerID, keyID, pubKey, storedPrivateKey, sig)
 	return err
 }
 
@@ -57,6 +121,9 @@ func DeletePublicPreKeyByID(keyID string) error {
 
 // FindPrivateKeyByID retrieves the private key associated with a KeyID (for receivers).
 func FindPrivateKeyByID(keyID string) (string, error) {
+	if DB == nil {
+		return "", fmt.Errorf("database not initialized")
+	}
 	var encryptedPriv string
 	err := DB.QueryRow("SELECT private_key FROM prekeys WHERE key_id = ?", keyID).Scan(&encryptedPriv)
 	if err != nil {
@@ -65,23 +132,79 @@ func FindPrivateKeyByID(keyID string) (string, error) {
 	return DecryptColumn(encryptedPriv)
 }
 
-// FetchOnePreKey retrieves one pre-key. If it belongs to someone else, it's DELETED (one-time use).
-// If it belongs to selfID, it is NOT deleted so we can still use it for decryption.
+// FetchOnePreKey atomically issues a public prekey at most once. Private keys
+// remain available for decryption until the receiver explicitly deletes them.
 func FetchOnePreKey(targetOwnerID string, selfID string) (keyID string, pubKey string, sig string, err error) {
-	row := DB.QueryRow("SELECT key_id, public_key, signature FROM prekeys WHERE owner_id = ? ORDER BY created_at ASC LIMIT 1", targetOwnerID)
-	err = row.Scan(&keyID, &pubKey, &sig)
-	if err == nil {
-		// Enforce One-Time Use ONLY if it's not our own key
-		if targetOwnerID != selfID {
-			DeletePublicPreKeyByID(keyID)
+	if DB == nil {
+		return "", "", "", fmt.Errorf("database not initialized")
+	}
+	tx, err := DB.Begin()
+	if err != nil {
+		return "", "", "", err
+	}
+	defer tx.Rollback()
+	var privateKey sql.NullString
+	// UPDATE ... RETURNING claims the public half in one statement. The
+	// transaction also removes public-only remote keys before reporting success.
+	err = tx.QueryRow(`UPDATE prekeys SET public_consumed = 1 WHERE key_id = (
+		SELECT key_id FROM prekeys WHERE owner_id = ? AND public_consumed = 0
+		ORDER BY created_at ASC, rowid ASC LIMIT 1
+	) RETURNING key_id, public_key, signature, private_key`, targetOwnerID).Scan(&keyID, &pubKey, &sig, &privateKey)
+	if err != nil {
+		return "", "", "", err
+	}
+	if targetOwnerID != selfID && privateKey.String == "" {
+		if _, err = tx.Exec("DELETE FROM prekeys WHERE key_id = ?", keyID); err != nil {
+			return "", "", "", err
 		}
+	}
+	err = tx.Commit()
+	if err != nil {
+		return "", "", "", err
 	}
 	return
 }
 
 // GetPreKeyCount returns how many keys are left for a user.
 func GetPreKeyCount(ownerID string) int {
+	if DB == nil {
+		return 0
+	}
 	var count int
-	DB.QueryRow("SELECT COUNT(*) FROM prekeys WHERE owner_id = ?", ownerID).Scan(&count)
+	DB.QueryRow("SELECT COUNT(*) FROM prekeys WHERE owner_id = ? AND public_consumed = 0", ownerID).Scan(&count)
 	return count
+}
+
+// HasPreKeysByOwner includes issued prekeys whose private half is retained.
+// This supports checking known owners independently of refill availability.
+func HasPreKeysByOwner(ownerID string) bool {
+	if DB == nil {
+		return false
+	}
+	var exists bool
+	err := DB.QueryRow("SELECT EXISTS(SELECT 1 FROM prekeys WHERE owner_id = ?)", ownerID).Scan(&exists)
+	return err == nil && exists
+}
+
+// SavePreKeyOwnerPublicKey retains the uploader's authenticated identity key so
+// fetched prekeys remain verifiable when the owner uses a hashed peer ID.
+func SavePreKeyOwnerPublicKey(ownerID, publicKeyB64 string) error {
+	if DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	if ownerID == "" || publicKeyB64 == "" {
+		return fmt.Errorf("prekey owner identity and public key are required")
+	}
+	_, err := DB.Exec(`INSERT INTO prekey_owners (owner_id, public_key) VALUES (?, ?)
+		ON CONFLICT(owner_id) DO UPDATE SET public_key = excluded.public_key`, ownerID, publicKeyB64)
+	return err
+}
+
+func LoadPreKeyOwnerPublicKey(ownerID string) (string, error) {
+	if DB == nil {
+		return "", fmt.Errorf("database not initialized")
+	}
+	var publicKey string
+	err := DB.QueryRow("SELECT public_key FROM prekey_owners WHERE owner_id = ?", ownerID).Scan(&publicKey)
+	return publicKey, err
 }

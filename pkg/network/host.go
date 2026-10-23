@@ -167,7 +167,7 @@ func getSystemTotalMemory() uint64 {
 	return uint64(cpus) * 2 * 1024 * 1024 * 1024
 }
 
-func autoDetectRelayLimits() (lowWater, highWater int, rcmgrScale int, maxReservations int) {
+func autoDetectRelayLimits() (lowWater, highWater, maxReservations int) {
 	cpus := runtime.NumCPU()
 	ramBytes := getSystemTotalMemory()
 	ramGB := ramBytes / (1024 * 1024 * 1024)
@@ -176,22 +176,63 @@ func autoDetectRelayLimits() (lowWater, highWater int, rcmgrScale int, maxReserv
 		Int("cpus", cpus).
 		Uint64("ram_gb", ramGB).
 		Msg(">>> HARDWARE AUTO-DETECTION: Estimating Dedicated Relay capacities")
+	return relayConnectionLimits(cpus, ramBytes)
+}
 
+func relayConnectionLimits(cpus int, ramBytes uint64) (lowWater, highWater, maxReservations int) {
+	ramGB := ramBytes / (1024 * 1024 * 1024)
 	// TIER 3: Skala Besar (>= 8 Cores ATAU >= 16 GB RAM)
 	if cpus >= 8 || ramGB >= 16 {
 		logger.Info().Msg(">>> AUTO-LIMITS: Selected TIER 3 (Large Scale Relay). Scaling up to 20,000 connections / 30,000 sirkuit.")
-		return 15000, 20000, 150, 30000
+		return 15000, 20000, 30000
 	}
 
 	// TIER 2: Skala Menengah (>= 4 Cores ATAU >= 4 GB RAM)
 	if cpus >= 4 || ramGB >= 4 {
 		logger.Info().Msg(">>> AUTO-LIMITS: Selected TIER 2 (Medium Scale Relay). Scaling up to 8,000 connections / 10,000 sirkuit.")
-		return 5000, 8000, 50, 10000
+		return 5000, 8000, 10000
 	}
 
 	// TIER 1: Skala Kecil (Bawaan / VPS murah)
 	logger.Info().Msg(">>> AUTO-LIMITS: Selected TIER 1 (Small Scale Relay). Scaling up to 1,000 connections / 1,000 sirkuit.")
-	return 500, 1000, 10, 1000
+	return 500, 1000, 1000
+}
+
+func nodeResourceLimits(ramBytes uint64, highWater int, clientOnly bool) rcmgr.ConcreteLimitConfig {
+	// Scale expects a memory budget in bytes and a file-descriptor count.
+	// Reserve one eighth of RAM for the network, with a smaller client budget.
+	memoryBudget := int64(ramBytes / 8)
+	if clientOnly {
+		memoryBudget = int64(ramBytes / 64)
+		if memoryBudget > 128<<20 {
+			memoryBudget = 128 << 20
+		}
+	}
+	if memoryBudget < 32<<20 {
+		memoryBudget = 32 << 20
+	}
+	// Let the connection manager reach its high watermark before the resource
+	// manager intervenes, including headroom while pruning runs asynchronously.
+	connectionBudget := highWater * 2
+	streamBudget := connectionBudget * 16
+	fdBudget := connectionBudget * 2
+	defaults := rcmgr.DefaultLimits.Scale(memoryBudget, fdBudget)
+	limits := rcmgr.PartialLimitConfig{
+		System: rcmgr.ResourceLimits{
+			Conns: rcmgr.LimitVal(connectionBudget), ConnsInbound: rcmgr.LimitVal(connectionBudget), ConnsOutbound: rcmgr.LimitVal(connectionBudget),
+			Streams: rcmgr.LimitVal(streamBudget), StreamsInbound: rcmgr.LimitVal(streamBudget), StreamsOutbound: rcmgr.LimitVal(streamBudget),
+			FD: rcmgr.LimitVal(fdBudget), Memory: rcmgr.LimitVal64(memoryBudget),
+		},
+		ServiceDefault: rcmgr.ResourceLimits{
+			Streams: rcmgr.LimitVal(streamBudget), StreamsInbound: rcmgr.LimitVal(streamBudget), StreamsOutbound: rcmgr.LimitVal(streamBudget),
+			Memory: rcmgr.LimitVal64(memoryBudget),
+		},
+		ProtocolDefault: rcmgr.ResourceLimits{
+			Streams: rcmgr.LimitVal(streamBudget), StreamsInbound: rcmgr.LimitVal(streamBudget), StreamsOutbound: rcmgr.LimitVal(streamBudget),
+			Memory: rcmgr.LimitVal64(memoryBudget),
+		},
+	}
+	return limits.Build(defaults)
 }
 
 // NewNode creates a new libp2p host.
@@ -211,15 +252,13 @@ func NewNode(ctx context.Context, cfg Config) (host.Host, error) {
 	// Limits active connections to save CPU/Battery/Bandwidth
 	lowWater := 100
 	highWater := 1000
-	rcmgrScale := 10
 	maxReservations := 1000
 
 	if IsClientOnly || isAndroid {
 		lowWater = 15
 		highWater = 40
-		rcmgrScale = 1
 	} else if IsDedicated {
-		lowWater, highWater, rcmgrScale, maxReservations = autoDetectRelayLimits()
+		lowWater, highWater, maxReservations = autoDetectRelayLimits()
 	}
 
 	cm, err := connmgr.NewConnManager(
@@ -232,17 +271,11 @@ func NewNode(ctx context.Context, cfg Config) (host.Host, error) {
 	}
 
 	// 0.1 Resource Manager (The "Security Guard")
-	var limitConfig rcmgr.ConcreteLimitConfig
-	if IsClientOnly || isAndroid {
-		// Use default concrete limits (scale by 1x)
-		limitConfig = rcmgr.DefaultLimits.Scale(1, 1)
-	} else {
-		// Scale default limits dynamically to support scaling connections (Relay/Server only)
-		limitConfig = rcmgr.DefaultLimits.Scale(int64(rcmgrScale), rcmgrScale)
-	}
+	limitConfig := nodeResourceLimits(getSystemTotalMemory(), highWater, IsClientOnly || isAndroid)
 	limiter := rcmgr.NewFixedLimiter(limitConfig)
 	rm, err := rcmgr.NewResourceManager(limiter)
 	if err != nil {
+		_ = cm.Close()
 		return nil, fmt.Errorf("failed to create resource manager: %w", err)
 	}
 
@@ -358,6 +391,8 @@ func NewNode(ctx context.Context, cfg Config) (host.Host, error) {
 
 	h, err := libp2p.New(opts...)
 	if err != nil {
+		_ = rm.Close()
+		_ = cm.Close()
 		return nil, fmt.Errorf("failed to create libp2p host: %w", err)
 	}
 	GlobalHost = h
@@ -386,13 +421,20 @@ func NewNode(ctx context.Context, cfg Config) (host.Host, error) {
 	discoverPublicIPAsync(h)
 
 	go func() {
-		sub, _ := h.EventBus().Subscribe(new(event.EvtLocalAddressesUpdated))
+		sub, err := h.EventBus().Subscribe(new(event.EvtLocalAddressesUpdated))
+		if err != nil {
+			logger.Warn().Err(err).Msg("Unable to monitor local address updates")
+			return
+		}
 		defer sub.Close()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-sub.Out():
+			case _, ok := <-sub.Out():
+				if !ok {
+					return
+				}
 				logger.Info().Msg("Network addresses updated")
 				printAddrs()
 			}
@@ -406,6 +448,7 @@ func NewNode(ctx context.Context, cfg Config) (host.Host, error) {
 		go LoadPeers(h, cfg.DataDir)
 		go func() {
 			ticker := time.NewTicker(10 * time.Minute)
+			defer ticker.Stop()
 			for {
 				select {
 				case <-ctx.Done():

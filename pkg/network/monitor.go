@@ -29,10 +29,16 @@ var (
 )
 
 func StartNetworkMonitor(ctx context.Context, h host.Host) {
+	if ForceClientOnly {
+		logger.Debug().Msg("Network quality monitor disabled for forced client-only mode")
+		return
+	}
+
 	ticker := time.NewTicker(30 * time.Second)
 	ps := ping.NewPingService(h)
 
 	go func() {
+		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
@@ -50,30 +56,48 @@ func checkNetworkQuality(ctx context.Context, h host.Host, ps *ping.PingService)
 		return
 	}
 
+	totalLatency, count := measurePeerLatency(ctx, peers, ps.Ping)
+
+	if count > 0 && ctx.Err() == nil {
+		updateRelayMode(totalLatency / time.Duration(count))
+	}
+}
+
+func updateRelayMode(avgLatency time.Duration) {
+	// Dedicated infrastructure keeps its configured role; a slow peer must not
+	// demote it permanently (dedicated nodes are excluded from auto-promotion).
+	if IsDedicated {
+		return
+	}
+	if avgLatency > MaxLatencyThreshold && !IsClientOnly {
+		IsClientOnly = true
+		logger.Warn().Dur("avg_rtt", avgLatency).Msg("Network quality degraded. Switching to Client-Only mode")
+	} else if avgLatency < MaxLatencyThreshold/5*2 && IsClientOnly && !ForceClientOnly {
+		IsClientOnly = false
+		logger.Info().Dur("avg_rtt", avgLatency).Msg("Network quality improved. Enabling Hybrid Mesh features")
+	}
+}
+
+func measurePeerLatency(ctx context.Context, peers []peer.ID, pingPeer func(context.Context, peer.ID) <-chan ping.Result) (time.Duration, int) {
 	var totalLatency time.Duration
 	count := 0
-
 	for _, p := range peers {
+		if ctx.Err() != nil {
+			break
+		}
 		pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		res := <-ps.Ping(pCtx, p)
+		results := pingPeer(pCtx, p)
+		select {
+		case <-pCtx.Done():
+		case res, ok := <-results:
+			if ok && res.Error == nil {
+				totalLatency += res.RTT
+				count++
+			}
+		}
 		cancel()
-
-		if res.Error == nil {
-			totalLatency += res.RTT
-			count++
-		}
 	}
-
-	if count > 0 {
-		avgLatency := totalLatency / time.Duration(count)
-		if avgLatency > 500*time.Millisecond && !IsClientOnly {
-			IsClientOnly = true
-			logger.Warn().Dur("avg_rtt", avgLatency).Msg("Network quality degraded. Switching to Client-Only mode")
-		} else if avgLatency < 200*time.Millisecond && IsClientOnly && !IsDedicated && !ForceClientOnly {
-			IsClientOnly = false
-			logger.Info().Dur("avg_rtt", avgLatency).Msg("Network quality improved. Enabling Hybrid Mesh features")
-		}
-	}
+	return totalLatency, count
 }
 
 func RunDetailedPeerMonitor(ctx context.Context, h host.Host, relaySource chan<- peer.AddrInfo) {

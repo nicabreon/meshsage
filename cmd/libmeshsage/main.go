@@ -48,14 +48,6 @@ import (
 	corestore "github.com/nicabreon/meshsage/pkg/storage"
 )
 
-// Global state variables
-var (
-	globalHost   host.Host
-	globalPriv   crypto.PrivKey
-	globalCtx    context.Context
-	globalCancel context.CancelFunc
-)
-
 var (
 	globalPortIDs []int64
 	portMutex     sync.RWMutex
@@ -176,16 +168,16 @@ func (q *Queue) Pop() string {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	// Wake up every 500ms via a background ticker so we never block forever
+	timedOut := false
 	timer := time.AfterFunc(500*time.Millisecond, func() {
+		q.mu.Lock()
+		timedOut = true
 		q.cond.Broadcast()
+		q.mu.Unlock()
 	})
 	defer timer.Stop()
-
-	for len(q.events) == 0 && !q.closed {
+	for len(q.events) == 0 && !q.closed && !timedOut {
 		q.cond.Wait()
-		// Reset the timer for next wait cycle
-		timer.Reset(500 * time.Millisecond)
 	}
 
 	if len(q.events) == 0 {
@@ -196,7 +188,7 @@ func (q *Queue) Pop() string {
 	return event
 }
 
-var eventQueue = NewQueue()
+var eventQueue = newQueueSlot()
 
 // EventWriter redirects log & system messages directly to our Event Queue
 type EventWriter struct {
@@ -243,27 +235,10 @@ func isKnownChatPeer(peerID string) bool {
 
 //export StartNode
 func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, enableRelayVal C.int) *C.char {
-	// Clean up previous host and context if they exist (prevents resource/port collision on restart)
-	if globalHost != nil {
-		logger.Warn().Msg("Starting a new Go node, but a previous node is still running. Stopping it in background...")
-		if globalCancel != nil {
-			globalCancel()
-		}
-
-		oldHost := globalHost
-		go func() {
-			logger.Info().Msg("Closing old host in background...")
-			_ = oldHost.Close()
-			logger.Info().Msg("Old host successfully closed in background")
-		}()
-		globalHost = nil
-
-		// Close the old queue so blocked Pop() callers wake up and exit
-		eventQueue.Close()
-		// Replace with fresh queue for this session
-		eventQueue = NewQueue()
-		time.Sleep(100 * time.Millisecond) // Give the OS a brief moment to yield
-	}
+	nodeLifecycleMu.Lock()
+	defer nodeLifecycleMu.Unlock()
+	stopNodeRuntime()
+	eventQueue.Reset()
 
 	// Reset the globalPortIDs so pending startup events are queued until Dart registers its new Port ID.
 	// This prevents Go from pushing events to the dead port ID from the pre-restart Dart VM session.
@@ -314,7 +289,6 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 			return C.CString("Failed to load private key: " + err.Error())
 		}
 	}
-	globalPriv = priv
 
 	// Initialize SQLite encryption key before initializing database
 	if priv != nil {
@@ -326,6 +300,19 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 	// 4. Database Setup
 	if err := corestore.InitDatabase(dbPath); err != nil {
 		return C.CString("Failed to init SQLite: " + err.Error())
+	}
+	localPeerID, err := peer.IDFromPrivateKey(priv)
+	if err != nil {
+		return C.CString("Failed to read local peer identity: " + err.Error())
+	}
+	// Rehydrate protocol memory from this identity's profile before services
+	// can answer profile requests or send E2EE key shares. This also clears any
+	// values left by a previous identity or a database without a profile row.
+	if err := coreproto.RestoreLocalProfileInfo(localPeerID.String()); err != nil {
+		logger.Info().Err(err).Str("peerID", localPeerID.String()).Msg("No saved local profile to restore")
+	}
+	if err := corestore.EnsureOutgoingGroupMessageIDs(localPeerID.String()); err != nil {
+		return C.CString("Failed to restore outgoing group message IDs: " + err.Error())
 	}
 	coreproto.InitStats()
 
@@ -351,7 +338,17 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 	}
 
 	// 5. Setup Host Context & Relays
-	globalCtx, globalCancel = context.WithCancel(context.Background())
+	globalCtx, globalCancel := context.WithCancel(context.Background())
+	started := false
+	var startedHost host.Host
+	defer func() {
+		if !started {
+			globalCancel()
+			if startedHost != nil {
+				_ = startedHost.Close()
+			}
+		}
+	}()
 
 	var staticRelays []peer.AddrInfo
 	for _, s := range DefaultSeeds {
@@ -370,13 +367,9 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 
 	enableRelay := enableRelayVal != 0
 
-	// Build the Node host.
-	// Use a short timeout so we don't hang forever if the port from the previous
-	// session is still held by Android OS (happens on reinstall-without-uninstall).
-	hostCtx, hostCancel := context.WithTimeout(globalCtx, 10*time.Second)
-	defer hostCancel()
-
-	host, err := corenet.NewNode(hostCtx, corenet.Config{
+	// NewNode also starts address monitoring and peer persistence workers.
+	// Their context must remain alive until StopNode cancels the runtime.
+	host, err := corenet.NewNode(globalCtx, corenet.Config{
 		ListenAddr:   fmt.Sprintf("/ip4/0.0.0.0/tcp/%d", port),
 		PrivateKey:   priv,
 		DataDir:      filepath.Dir(dbPath),
@@ -405,7 +398,7 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 			return C.CString("Failed to build host: " + err.Error())
 		}
 	}
-	globalHost = host
+	startedHost = host
 
 	// 7. Initialize Protocols
 	dhtRouting, err := corenet.SetupDHT(globalCtx, host)
@@ -441,7 +434,9 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 	}
 	go func() {
 		// Wait a moment for connections to seeds to settle before querying time
-		time.Sleep(2 * time.Second)
+		if !waitForNodeContext(globalCtx, 2*time.Second) {
+			return
+		}
 		coreproto.SyncTimeWithRelays(globalCtx, host, seedIDs)
 	}()
 
@@ -500,46 +495,27 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 		}
 	}
 
-	// Background group restoration on startup once connected to at least one peer
-	go func() {
-		ticker := time.NewTicker(500 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-globalCtx.Done():
-				return
-			case <-ticker.C:
-				if len(host.Network().Peers()) > 0 {
-					logger.Info().Msg("Connected to at least one peer. Starting background group restoration...")
-					if errRestore := coreproto.RestoreGroups(globalCtx, host, priv); errRestore != nil {
-						logger.Error().Err(errRestore).Msg("Background group restoration failed")
-					}
-					return
-				}
-			}
-		}
-	}()
+	// Subscriptions are local state: restore them before exposing the runtime to
+	// Dart, even offline. Waiting for a peer made visible, persisted rooms fail
+	// with "not in group" during startup or whenever the seeds were unreachable.
+	if errRestore := coreproto.RestoreGroups(globalCtx, host, priv); errRestore != nil {
+		logger.Error().Err(errRestore).Msg("Group restoration failed")
+	}
 
 	// Set connection notifications
-	var recentlyConnected sync.Map
+	peerEvents := newPeerEventTracker()
+	resumeCoordinator := &resumeCoordinator{}
 	host.Network().Notify(&network.NotifyBundle{
 		ConnectedF: func(n network.Network, conn network.Conn) {
 			remoteID := conn.RemotePeer()
-			now := time.Now()
-			if last, ok := recentlyConnected.Load(remoteID); ok {
-				if now.Sub(last.(time.Time)) < 5*time.Second {
-					return
-				}
+			eventType := peerConnectionTransition(peerEvents, remoteID, peerHasConnections(n, remoteID))
+			if eventType == "" {
+				return
 			}
-			recentlyConnected.Store(remoteID, now)
-
-			// Push peer connected event to front UI
-			peerEv := map[string]string{
-				"type":    "peer_connected",
-				"peer_id": remoteID.String(),
+			pushPeerConnectionEvent(eventType, remoteID)
+			if eventType != "peer_connected" {
+				return
 			}
-			data, _ := json.Marshal(peerEv)
-			eventQueue.Push(string(data))
 
 			logger.Info().Str("peerID", remoteID.String()).Msg(">>> NEW PEER CONNECTED")
 
@@ -550,7 +526,9 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 			// on this peer's previous (stale) connection, e.g. during a WiFi→mobile
 			// handover. We wait 2s for the new connection to fully stabilise first.
 			go func(peerID peer.ID) {
-				time.Sleep(2 * time.Second)
+				if !waitForNodeContext(globalCtx, 2*time.Second) {
+					return
+				}
 				coreproto.DrainPendingDirectQueue(globalCtx, host, peerID)
 			}(remoteID)
 
@@ -558,7 +536,9 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 				var protos []protocol.ID
 				var err error
 				for i := 0; i < 5; i++ {
-					time.Sleep(2 * time.Second)
+					if !waitForNodeContext(globalCtx, 2*time.Second) {
+						return
+					}
 					protos, err = host.Peerstore().GetProtocols(remoteID)
 					if err == nil && len(protos) > 0 {
 						break
@@ -578,7 +558,7 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 				}
 				if isInfra {
 					logger.Info().Str("peerID", remoteID.String()).Msg("IDENTIFIED INFRASTRUCTURE: Triggering Mailbox Sync Manager")
-					go coreproto.StartMailboxSync(globalCtx, host, remoteID, priv)
+					go coreproto.WakeMailboxSync(globalCtx, host, remoteID, priv)
 				} else {
 					logger.Info().Str("peerID", remoteID.String()).Msg("Peer is a standard node (not infrastructure), checking if session setup is needed")
 					go func(targetID peer.ID) {
@@ -618,85 +598,35 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 		},
 		DisconnectedF: func(n network.Network, conn network.Conn) {
 			remoteID := conn.RemotePeer()
-			if n.Connectedness(remoteID) != network.Connected {
-				peerEv := map[string]string{
-					"type":    "peer_disconnected",
-					"peer_id": remoteID.String(),
-				}
-				data, _ := json.Marshal(peerEv)
-				eventQueue.Push(string(data))
+			eventType := peerConnectionTransition(peerEvents, remoteID, peerHasConnections(n, remoteID))
+			if eventType != "" {
+				pushPeerConnectionEvent(eventType, remoteID)
 			}
 		},
 	})
 
-	// Start reconnection loops in background (grouped by Peer ID to avoid dial backoff race conditions)
+	// Start periodic reconnection checks. ResumeNetwork and this loop share a
+	// single-flight coordinator so overlapping lifecycle wakeups never fight.
 	go func() {
 		// Group seeds by Peer ID once
-		groupedSeeds := make(map[peer.ID][]multiaddr.Multiaddr)
-		for _, s := range DefaultSeeds {
-			ma, err := multiaddr.NewMultiaddr(s)
-			if err != nil {
-				continue
-			}
-			pinfo, err := peer.AddrInfoFromP2pAddr(ma)
-			if err != nil {
-				continue
-			}
-			groupedSeeds[pinfo.ID] = append(groupedSeeds[pinfo.ID], pinfo.Addrs...)
-		}
-
-		var seedsInfo []peer.AddrInfo
-		for id, addrs := range groupedSeeds {
-			seedsInfo = append(seedsInfo, peer.AddrInfo{
-				ID:    id,
-				Addrs: addrs,
-			})
-		}
-
-		ticker := time.NewTicker(30 * time.Second)
-		defer ticker.Stop()
+		seedsInfo := parsePeerAddrs(DefaultSeeds)
 
 		for {
-			for _, pi := range seedsInfo {
-				if pi.ID == host.ID() {
-					continue
-				}
-
-				if host.Network().Connectedness(pi.ID) == network.Connected {
-					// Verify connection is actually alive by trying to open a stream.
-					// Stale QUIC connections will fail this check.
-					go func(pid peer.ID) {
-						dialCtx, cancel := context.WithTimeout(globalCtx, 3*time.Second)
-						defer cancel()
-						str, errStream := host.NewStream(dialCtx, pid, "/ipfs/ping/1.0.0")
-						if errStream != nil {
-							logger.Warn().Str("peerID", pid.String()).Msg("Stale connection detected. Closing peer connection to trigger reconnect.")
-							host.Network().ClosePeer(pid)
-						} else {
-							str.Close()
-						}
-					}(pi.ID)
-				} else {
-					// Clear dial backoff to allow immediate reconnection attempt.
-					if s, ok := host.Network().(*swarm.Swarm); ok {
-						s.Backoff().Clear(pi.ID)
-					}
-					logger.Debug().Str("peerID", pi.ID.String()).Msg("Attempting to reconnect to seed...")
-					go func(addrInfo peer.AddrInfo) {
-						if errDial := host.Connect(globalCtx, addrInfo); errDial != nil {
-							logger.Debug().Err(errDial).Str("peerID", addrInfo.ID.String()).Msg("Reconnection failed")
-						} else {
-							logger.Info().Str("peerID", addrInfo.ID.String()).Msg("Successfully reconnected to seed node")
-						}
-					}(pi)
+			allConnected := len(seedsInfo) > 0
+			for _, seed := range seedsInfo {
+				if !peerHasConnections(host.Network(), seed.ID) {
+					allConnected = false
+					break
 				}
 			}
+			if periodicSeedRecoveryDue(isClientOnly, allConnected, resumeCoordinator.LastStarted(), time.Now()) {
+				resumeCoordinator.Start(globalCtx, func(ctx context.Context) {
+					reconnectDefaultSeeds(ctx, host, seedsInfo, defaultResumeRetryDelays())
+				})
+			}
 
-			select {
-			case <-globalCtx.Done():
+			if !waitForNodeContext(globalCtx, seedRecoveryCheckDelay()) {
 				return
-			case <-ticker.C:
-				continue
 			}
 		}
 	}()
@@ -705,14 +635,28 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 	go corenet.RunDetailedPeerMonitor(globalCtx, host, relaySource)
 	go corenet.StartNetworkMonitor(globalCtx, host)
 
+	publishNodeRuntime(nodeRuntime{host: host, priv: priv, ctx: globalCtx, cancel: globalCancel, resumeCoordinator: resumeCoordinator, clientOnly: isClientOnly})
+	started = true
 	logger.Info().Msg("Meshsage P2P Embedded Node successfully booted!")
 
 	// Return null (nil) to represent success
 	return nil
 }
 
+func pushPeerConnectionEvent(eventType string, id peer.ID) {
+	data, _ := json.Marshal(map[string]string{
+		"type":    eventType,
+		"peer_id": id.String(),
+	})
+	eventQueue.Push(string(data))
+}
+
 //export SendDirectMessage
 func SendDirectMessage(targetStr, contentStr *C.char) *C.char {
+	runtime := nodeRuntimeSnapshot()
+	globalHost := runtime.host
+	globalPriv := runtime.priv
+	globalCtx := runtime.ctx
 	if globalHost == nil {
 		return C.CString("Error: Go node not started yet")
 	}
@@ -753,6 +697,10 @@ func SendDirectMessage(targetStr, contentStr *C.char) *C.char {
 
 //export InitiateSession
 func InitiateSession(targetStr *C.char) *C.char {
+	runtime := nodeRuntimeSnapshot()
+	globalHost := runtime.host
+	globalPriv := runtime.priv
+	globalCtx := runtime.ctx
 	if globalHost == nil {
 		return C.CString("Error: Go node not started yet")
 	}
@@ -791,6 +739,9 @@ func InitiateSession(targetStr *C.char) *C.char {
 
 //export SendReadReceipt
 func SendReadReceipt(targetStr, msgIDStr *C.char) *C.char {
+	runtime := nodeRuntimeSnapshot()
+	globalHost := runtime.host
+	globalCtx := runtime.ctx
 	if globalHost == nil {
 		return C.CString("Error: Go node not started yet")
 	}
@@ -819,6 +770,9 @@ func SendReadReceipt(targetStr, msgIDStr *C.char) *C.char {
 
 //export ResetPeerSession
 func ResetPeerSession(peerIDStr *C.char) *C.char {
+	runtime := nodeRuntimeSnapshot()
+	globalHost := runtime.host
+	globalCtx := runtime.ctx
 	peerIDRaw := C.GoString(peerIDStr)
 	if globalHost == nil || peerIDRaw == "" {
 		return C.CString("Host not initialized")
@@ -846,6 +800,9 @@ func ResetPeerSession(peerIDStr *C.char) *C.char {
 
 //export SendGroupChat
 func SendGroupChat(groupIDStr, contentStr *C.char) *C.char {
+	runtime := nodeRuntimeSnapshot()
+	globalHost := runtime.host
+	globalCtx := runtime.ctx
 	if globalHost == nil {
 		return C.CString("Error: Go node not started yet")
 	}
@@ -862,6 +819,10 @@ func SendGroupChat(groupIDStr, contentStr *C.char) *C.char {
 
 //export JoinGroup
 func JoinGroup(groupIDStr, membersStr *C.char) *C.char {
+	runtime := nodeRuntimeSnapshot()
+	globalHost := runtime.host
+	globalPriv := runtime.priv
+	globalCtx := runtime.ctx
 	if globalHost == nil {
 		return C.CString("Error: Go node not started yet")
 	}
@@ -904,6 +865,12 @@ func CreateGroup(membersStr *C.char) *C.char {
 
 //export SetAlias
 func SetAlias(peerIDStr, aliasStr *C.char) *C.char {
+	runtime := nodeRuntimeSnapshot()
+	if runtime.host == nil {
+		return C.CString("Error: Node not started")
+	}
+	globalHost := runtime.host
+	globalCtx := runtime.ctx
 	peerID := C.GoString(peerIDStr)
 	alias := C.GoString(aliasStr)
 
@@ -935,6 +902,9 @@ func SearchLocalAliases(queryStr *C.char) *C.char {
 	if err != nil {
 		return C.CString("[]")
 	}
+	if results == nil {
+		results = []corestore.AliasSearchResult{}
+	}
 	data, err := json.Marshal(results)
 	if err != nil {
 		return C.CString("[]")
@@ -944,6 +914,12 @@ func SearchLocalAliases(queryStr *C.char) *C.char {
 
 //export ResolveAlias
 func ResolveAlias(aliasStr *C.char) *C.char {
+	runtime := nodeRuntimeSnapshot()
+	if runtime.host == nil {
+		return C.CString("Error: Node not started")
+	}
+	globalHost := runtime.host
+	globalCtx := runtime.ctx
 	alias := C.GoString(aliasStr)
 	peerID, err := coreproto.ResolveAlias(globalCtx, globalHost, alias)
 	if err != nil {
@@ -952,8 +928,26 @@ func ResolveAlias(aliasStr *C.char) *C.char {
 	return C.CString(peerID)
 }
 
+//export ReverseResolveAlias
+func ReverseResolveAlias(peerIDStr *C.char) *C.char {
+	runtime := nodeRuntimeSnapshot()
+	if runtime.host == nil {
+		return C.CString("Error: Node not started")
+	}
+	globalHost := runtime.host
+	globalCtx := runtime.ctx
+	peerID := C.GoString(peerIDStr)
+	alias, err := coreproto.ReverseResolveAlias(globalCtx, globalHost, peerID)
+	if err != nil {
+		return C.CString("Error: " + err.Error())
+	}
+	return C.CString(alias)
+}
+
 //export GetLocalPeerID
 func GetLocalPeerID() *C.char {
+	runtime := nodeRuntimeSnapshot()
+	globalHost := runtime.host
 	if globalHost == nil {
 		return C.CString("Node not started")
 	}
@@ -976,74 +970,103 @@ func FreeString(ptr *C.char) {
 
 //export StopNode
 func StopNode() {
-	coreproto.SaveStatsNow()
-	coreproto.ShutdownBlockchain()
-	if globalHost != nil {
-		logger.Warn().Msg("Stopping the Go node in background...")
-		if globalCancel != nil {
-			globalCancel()
-		}
+	nodeLifecycleMu.Lock()
+	defer nodeLifecycleMu.Unlock()
+	stopNodeRuntime()
+	portMutex.Lock()
+	globalPortIDs = nil
+	portMutex.Unlock()
+	eventQueue.Reset()
+}
 
-		oldHost := globalHost
-		go func() {
-			_ = oldHost.Close()
-		}()
-		globalHost = nil
-
-		portMutex.Lock()
-		globalPortIDs = nil
-		portMutex.Unlock()
-
-		eventQueue.Close()
-		// Replace with fresh queue for future restarts
-		eventQueue = NewQueue()
+func stopNodeRuntime() {
+	old := detachNodeRuntime()
+	if old.cancel != nil {
+		old.cancel()
 	}
+	coreproto.CloseAllGroupSessions()
+	if old.host != nil {
+		coreproto.SaveStatsNow()
+		coreproto.ShutdownBlockchain()
+		_ = old.host.Close()
+	}
+}
+
+func reconnectDefaultSeeds(ctx context.Context, h host.Host, seeds []peer.AddrInfo, retryDelays []time.Duration) {
+	if h == nil || ctx == nil || ctx.Err() != nil {
+		return
+	}
+	if s, ok := h.Network().(*swarm.Swarm); ok {
+		reconnectPeers(ctx, seeds, retryDelays,
+			func(id peer.ID) bool { return resumePeerHealthy(ctx, h, id) },
+			s.Backoff().Clear,
+			func(ctx context.Context, info peer.AddrInfo) error {
+				dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				defer cancel()
+				logger.Info().Str("peer", info.ID.String()).Msg("Attempting to reconnect to seed peer")
+				if err := h.Connect(dialCtx, info); err != nil {
+					logger.Warn().Err(err).Str("peer", info.ID.String()).Msg("Failed to reconnect to seed peer")
+					return err
+				}
+				logger.Info().Str("peer", info.ID.String()).Msg("Successfully reconnected to seed peer")
+				return nil
+			},
+		)
+		return
+	}
+	reconnectPeers(ctx, seeds, retryDelays,
+		func(id peer.ID) bool { return resumePeerHealthy(ctx, h, id) }, nil,
+		func(ctx context.Context, info peer.AddrInfo) error {
+			dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			return h.Connect(dialCtx, info)
+		},
+	)
+}
+
+func resumePeerHealthy(ctx context.Context, h host.Host, id peer.ID) bool {
+	if !peerHasConnections(h.Network(), id) {
+		return false
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	stream, err := h.NewStream(network.WithAllowLimitedConn(probeCtx, "resume connection health check"), id, "/ipfs/ping/1.0.0")
+	if err == nil {
+		_ = stream.Close()
+		return true
+	}
+	// Cancellation belongs to this resume attempt, not to the peer's socket.
+	// Preserve the connection if StopNode or a newer runtime canceled the probe.
+	if ctx.Err() != nil {
+		return peerHasConnections(h.Network(), id)
+	}
+	logger.Warn().Err(err).Str("peer", id.String()).Msg("Stale peer connection detected during resume; reconnecting")
+	if ctx.Err() != nil {
+		return peerHasConnections(h.Network(), id)
+	}
+	_ = h.Network().ClosePeer(id)
+	return false
 }
 
 //export ResumeNetwork
 func ResumeNetwork() {
+	runtime := nodeRuntimeSnapshot()
+	globalHost := runtime.host
+	globalCtx := runtime.ctx
 	if globalHost == nil {
 		logger.Warn().Msg("ResumeNetwork called but globalHost is nil")
 		return
 	}
 	logger.Info().Msg("Resuming network connections...")
-
-	s, isSwarm := globalHost.Network().(*swarm.Swarm)
-
-	for _, seedStr := range DefaultSeeds {
-		ma, err := multiaddr.NewMultiaddr(seedStr)
-		if err != nil {
-			logger.Error().Err(err).Str("addr", seedStr).Msg("Failed to parse seed address")
-			continue
-		}
-		pinfo, err := peer.AddrInfoFromP2pAddr(ma)
-		if err != nil {
-			logger.Error().Err(err).Str("addr", seedStr).Msg("Failed to get peer info from seed address")
-			continue
-		}
-
-		if isSwarm {
-			s.Backoff().Clear(pinfo.ID)
-			logger.Debug().Str("peer", pinfo.ID.String()).Msg("Cleared swarm dial backoff for seed peer")
-		}
-
-		_ = globalHost.Network().ClosePeer(pinfo.ID)
-		logger.Info().Str("peer", pinfo.ID.String()).Msg("Closed connection to seed peer (dropping zombie sockets)")
-
-		go func(info peer.AddrInfo) {
-			ctx := globalCtx
-			if ctx == nil {
-				ctx = context.Background()
-			}
-			dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			defer cancel()
-			logger.Info().Str("peer", info.ID.String()).Msg("Attempting fresh dial to seed peer...")
-			if err := globalHost.Connect(dialCtx, info); err != nil {
-				logger.Warn().Err(err).Str("peer", info.ID.String()).Msg("Failed to reconnect to seed peer on resume")
-			} else {
-				logger.Info().Str("peer", info.ID.String()).Msg("Successfully reconnected to seed peer on resume")
-			}
-		}(*pinfo)
+	seeds := parsePeerAddrs(DefaultSeeds)
+	if runtime.resumeCoordinator == nil {
+		logger.Warn().Msg("ResumeNetwork called without a reconnect coordinator")
+		return
+	}
+	if !runtime.resumeCoordinator.Start(globalCtx, func(ctx context.Context) {
+		reconnectDefaultSeeds(ctx, globalHost, seeds, defaultResumeRetryDelays())
+	}) {
+		logger.Debug().Msg("Resume reconnect already in progress; coalescing duplicate request")
 	}
 }
 
@@ -1075,7 +1098,8 @@ func RegisterPort(portID C.int64_t) {
 
 //export GetNetworkStats
 func GetNetworkStats() *C.char {
-	return C.CString(coreproto.GetNetworkStatsJSON())
+	runtime := nodeRuntimeSnapshot()
+	return C.CString(networkStatsWithRuntime(coreproto.GetNetworkStatsJSON(), runtime))
 }
 
 //export GetVirtualTime
@@ -1085,6 +1109,9 @@ func GetVirtualTime() C.int64_t {
 
 //export TriggerTimeSync
 func TriggerTimeSync() {
+	runtime := nodeRuntimeSnapshot()
+	globalHost := runtime.host
+	globalCtx := runtime.ctx
 	if globalHost == nil {
 		return
 	}
@@ -1106,6 +1133,8 @@ func TriggerTimeSync() {
 
 //export GetChatHistory
 func GetChatHistory(targetIDVal *C.char, isGroupVal C.int, limit C.int, offset C.int) *C.char {
+	runtime := nodeRuntimeSnapshot()
+	globalHost := runtime.host
 	if globalHost == nil {
 		return C.CString("[]")
 	}
@@ -1119,6 +1148,10 @@ func GetChatHistory(targetIDVal *C.char, isGroupVal C.int, limit C.int, offset C
 		return C.CString("[]")
 	}
 
+	if messages == nil {
+		messages = []corestore.ChatMessageResult{}
+	}
+
 	data, err := json.Marshal(messages)
 	if err != nil {
 		logger.Error().Err(err).Msg("GetChatHistory: failed to marshal JSON")
@@ -1129,6 +1162,8 @@ func GetChatHistory(targetIDVal *C.char, isGroupVal C.int, limit C.int, offset C
 
 //export GetChatMetadata
 func GetChatMetadata() *C.char {
+	runtime := nodeRuntimeSnapshot()
+	globalHost := runtime.host
 	if globalHost == nil {
 		return C.CString("[]")
 	}
@@ -1138,6 +1173,10 @@ func GetChatMetadata() *C.char {
 	if err != nil {
 		logger.Error().Err(err).Msg("GetChatMetadata: failed to query metadata list")
 		return C.CString("[]")
+	}
+
+	if metadataList == nil {
+		metadataList = []corestore.ChatMetadata{}
 	}
 
 	data, err := json.Marshal(metadataList)
@@ -1150,6 +1189,8 @@ func GetChatMetadata() *C.char {
 
 //export MarkMessagesAsRead
 func MarkMessagesAsRead(targetIDVal *C.char, isGroupVal C.int) *C.char {
+	runtime := nodeRuntimeSnapshot()
+	globalHost := runtime.host
 	if globalHost == nil {
 		return C.CString("Error: host not initialized")
 	}
@@ -1176,6 +1217,8 @@ func DeleteMessageFFI(msgIDVal *C.char) *C.char {
 
 //export ClearChatHistoryFFI
 func ClearChatHistoryFFI(targetIDVal *C.char, isGroupVal C.int) *C.char {
+	runtime := nodeRuntimeSnapshot()
+	globalHost := runtime.host
 	if globalHost == nil {
 		return C.CString("Error: host not initialized")
 	}
@@ -1236,7 +1279,7 @@ func SaveOutgoingMessage(senderIDVal, recipientIDVal, contentVal, msgIDVal, msgH
 	msgType := C.GoString(msgTypeVal)
 	status := C.GoString(statusVal)
 
-	err := corestore.SaveMessage(senderID, recipientID, content, msgID, msgHash, msgType, status, 0)
+	err := corestore.SaveOutgoingMessage(senderID, recipientID, content, msgID, msgHash, msgType, status)
 	if err != nil {
 		return C.CString("Error: " + err.Error())
 	}
@@ -1245,6 +1288,12 @@ func SaveOutgoingMessage(senderIDVal, recipientIDVal, contentVal, msgIDVal, msgH
 
 //export CreateGroupProper
 func CreateGroupProper(aliasStr, groupTypeStr, membersStr *C.char) *C.char {
+	runtime := nodeRuntimeSnapshot()
+	if runtime.host == nil {
+		return C.CString("Error: Node not started")
+	}
+	globalHost := runtime.host
+	globalCtx := runtime.ctx
 	alias := C.GoString(aliasStr)
 	groupType := strings.ToUpper(C.GoString(groupTypeStr))
 	membersCSV := C.GoString(membersStr)
@@ -1284,7 +1333,7 @@ func CreateGroupProper(aliasStr, groupTypeStr, membersStr *C.char) *C.char {
 	// Sign Metadata
 	privKey := globalHost.Peerstore().PrivKey(globalHost.ID())
 	createdAt := time.Now().Unix()
-	dataToSign := []byte(groupID + alias + globalHost.ID().String() + fmt.Sprintf("%d", createdAt))
+	dataToSign := coreproto.GroupMetadataSigningData(groupID, alias, globalHost.ID().String(), groupType, createdAt)
 	sigBytes, err := privKey.Sign(dataToSign)
 	if err != nil {
 		return C.CString("Error: Failed to sign metadata: " + err.Error())
@@ -1304,28 +1353,12 @@ func CreateGroupProper(aliasStr, groupTypeStr, membersStr *C.char) *C.char {
 	}
 
 	// Send invitations to members (GINVITE)
-	localKey, _ := corestore.GetGroupLocalKey(groupID)
-	invitePayload := struct {
-		Meta    corestore.GroupMetadata `json:"meta"`
-		Members []string                `json:"members"`
-		GKey    string                  `json:"gkey"`
-	}{
-		Meta: corestore.GroupMetadata{
-			GroupID:    groupID,
-			GroupAlias: alias,
-			CreatorID:  globalHost.ID().String(),
-			GroupType:  groupType,
-			CreatedAt:  createdAt,
-			Signature:  sigB64,
-		},
-		Members: members,
-		GKey:    base64.StdEncoding.EncodeToString(localKey),
-	}
-	inviteBytes, _ := json.Marshal(invitePayload)
-	inviteMsg := "GINVITE:" + string(inviteBytes)
-
 	for _, m := range members {
 		if m != globalHost.ID().String() {
+			inviteMsg, err := coreproto.BuildGroupInvitation(globalHost, groupID, m)
+			if err != nil {
+				return C.CString("Error: Failed to prepare group invitation: " + err.Error())
+			}
 			targetID, errDec := peer.Decode(m)
 			if errDec == nil {
 				go func(t peer.ID) {
@@ -1342,6 +1375,12 @@ func CreateGroupProper(aliasStr, groupTypeStr, membersStr *C.char) *C.char {
 
 //export JoinGroupProper
 func JoinGroupProper(aliasStr *C.char) *C.char {
+	runtime := nodeRuntimeSnapshot()
+	if runtime.host == nil {
+		return C.CString("Error: Node not started")
+	}
+	globalHost := runtime.host
+	globalCtx := runtime.ctx
 	alias := C.GoString(aliasStr)
 	if !strings.HasPrefix(alias, "@") {
 		alias = "@" + alias
@@ -1376,6 +1415,12 @@ func JoinGroupProper(aliasStr *C.char) *C.char {
 
 //export GroupAddMember
 func GroupAddMember(aliasOrIDStr, memberStr *C.char) *C.char {
+	runtime := nodeRuntimeSnapshot()
+	if runtime.host == nil {
+		return C.CString("Error: Node not started")
+	}
+	globalHost := runtime.host
+	globalCtx := runtime.ctx
 	aliasOrID := C.GoString(aliasOrIDStr)
 	member := C.GoString(memberStr)
 
@@ -1408,32 +1453,16 @@ func GroupAddMember(aliasOrIDStr, memberStr *C.char) *C.char {
 		}
 	}
 
-	// Save member locally
-	err = corestore.AddGroupMemberV2(meta.GroupID, member, "MEMBER")
-	if err != nil {
-		return C.CString("Error: Failed to add member locally: " + err.Error())
+	if err := coreproto.SendGroupControlMessage(globalCtx, globalHost, meta.GroupID, "ADD", member); err != nil {
+		return C.CString("Error: Failed to add member: " + err.Error())
 	}
 
 	// Send GINVITE to new member
 	privKey := globalHost.Peerstore().PrivKey(globalHost.ID())
-	localKey, _ := corestore.GetGroupLocalKey(meta.GroupID)
-	existingMembers, _ := corestore.GetGroupMembersV2(meta.GroupID)
-	var memberIDs []string
-	for _, m := range existingMembers {
-		memberIDs = append(memberIDs, m.PeerID)
+	inviteMsg, err := coreproto.BuildGroupInvitation(globalHost, meta.GroupID, member)
+	if err != nil {
+		return C.CString("Error: Failed to prepare group invitation: " + err.Error())
 	}
-
-	invitePayload := struct {
-		Meta    corestore.GroupMetadata `json:"meta"`
-		Members []string                `json:"members"`
-		GKey    string                  `json:"gkey"`
-	}{
-		Meta:    meta,
-		Members: memberIDs,
-		GKey:    base64.StdEncoding.EncodeToString(localKey),
-	}
-	inviteBytes, _ := json.Marshal(invitePayload)
-	inviteMsg := "GINVITE:" + string(inviteBytes)
 
 	targetID, errDec := peer.Decode(member)
 	if errDec != nil {
@@ -1446,17 +1475,17 @@ func GroupAddMember(aliasOrIDStr, memberStr *C.char) *C.char {
 		}
 	}()
 
-	// Broadcast GCMD:ADD to existing members
-	errCtrl := coreproto.SendGroupControlMessage(globalCtx, globalHost, meta.GroupID, "ADD", member)
-	if errCtrl != nil {
-		return C.CString("Error: Failed to broadcast add command: " + errCtrl.Error())
-	}
-
 	return nil
 }
 
 //export GroupRemoveMember
 func GroupRemoveMember(aliasOrIDStr, memberStr *C.char) *C.char {
+	runtime := nodeRuntimeSnapshot()
+	if runtime.host == nil {
+		return C.CString("Error: Node not started")
+	}
+	globalHost := runtime.host
+	globalCtx := runtime.ctx
 	aliasOrID := C.GoString(aliasOrIDStr)
 	member := C.GoString(memberStr)
 
@@ -1491,26 +1520,17 @@ func GroupRemoveMember(aliasOrIDStr, memberStr *C.char) *C.char {
 		return C.CString("Error: Failed to broadcast remove command: " + errCtrl.Error())
 	}
 
-	// Process locally
-	privKey := globalHost.Peerstore().PrivKey(globalHost.ID())
-	payload := fmt.Sprintf("GCMD:REMOVE:%s", member)
-	dataToSign := []byte(payload + globalHost.ID().String())
-	sigBytes, _ := privKey.Sign(dataToSign)
-	sigB64 := base64.StdEncoding.EncodeToString(sigBytes)
-
-	gMsg := coreproto.GroupMessage{
-		SenderID:  globalHost.ID().String(),
-		Payload:   payload,
-		Signature: sigB64,
-	}
-
-	coreproto.ProcessGroupControlMessage(globalCtx, globalHost, meta.GroupID, gMsg)
-
 	return nil
 }
 
 //export GroupExit
 func GroupExit(aliasOrIDStr *C.char) *C.char {
+	runtime := nodeRuntimeSnapshot()
+	if runtime.host == nil {
+		return C.CString("Error: Node not started")
+	}
+	globalHost := runtime.host
+	globalCtx := runtime.ctx
 	aliasOrID := C.GoString(aliasOrIDStr)
 
 	meta, err := corestore.LoadGroupMetadata(aliasOrID)
@@ -1532,17 +1552,20 @@ func GroupExit(aliasOrIDStr *C.char) *C.char {
 	// Broadcast GCMD:EXIT
 	errCtrl := coreproto.SendGroupControlMessage(globalCtx, globalHost, meta.GroupID, "EXIT", globalHost.ID().String())
 	if errCtrl != nil {
-		logger.Warn().Msgf("Failed to broadcast exit command: %v", errCtrl)
+		return C.CString("Error: Failed to exit group: " + errCtrl.Error())
 	}
-
-	// Exit locally (unsubscribe, close topic, delete metadata)
-	coreproto.ExitGroupLocally(meta.GroupID)
 
 	return nil
 }
 
 //export GroupDisband
 func GroupDisband(aliasOrIDStr *C.char) *C.char {
+	runtime := nodeRuntimeSnapshot()
+	if runtime.host == nil {
+		return C.CString("Error: Node not started")
+	}
+	globalHost := runtime.host
+	globalCtx := runtime.ctx
 	aliasOrID := C.GoString(aliasOrIDStr)
 
 	meta, err := corestore.LoadGroupMetadata(aliasOrID)
@@ -1566,21 +1589,6 @@ func GroupDisband(aliasOrIDStr *C.char) *C.char {
 	if errCtrl != nil {
 		return C.CString("Error: Failed to broadcast disband command: " + errCtrl.Error())
 	}
-
-	// Disband locally
-	privKey := globalHost.Peerstore().PrivKey(globalHost.ID())
-	payload := "GCMD:DISBAND:"
-	dataToSign := []byte(payload + globalHost.ID().String())
-	sigBytes, _ := privKey.Sign(dataToSign)
-	sigB64 := base64.StdEncoding.EncodeToString(sigBytes)
-
-	gMsg := coreproto.GroupMessage{
-		SenderID:  globalHost.ID().String(),
-		Payload:   payload,
-		Signature: sigB64,
-	}
-
-	coreproto.ProcessGroupControlMessage(globalCtx, globalHost, meta.GroupID, gMsg)
 
 	return nil
 }
@@ -1647,6 +1655,8 @@ func GetGroupInfo(aliasOrIDStr *C.char) *C.char {
 
 //export GetJoinedGroups
 func GetJoinedGroups() *C.char {
+	runtime := nodeRuntimeSnapshot()
+	globalHost := runtime.host
 	if globalHost == nil {
 		return C.CString("[]")
 	}
@@ -1696,8 +1706,22 @@ func GetJoinedGroups() *C.char {
 	return C.CString(string(bytes))
 }
 
+//export SetMailboxPollingInterval
+func SetMailboxPollingInterval(seconds C.int) *C.char {
+	if nodeRuntimeSnapshot().host == nil {
+		return C.CString("Error: Node not started")
+	}
+	if err := coreproto.SetMailboxPollingInterval(int(seconds)); err != nil {
+		return C.CString(err.Error())
+	}
+	return nil
+}
+
 //export TriggerMailboxFetch
 func TriggerMailboxFetch() *C.char {
+	runtime := nodeRuntimeSnapshot()
+	globalHost := runtime.host
+	globalCtx := runtime.ctx
 	if globalHost == nil {
 		return C.CString("Error: Node not started")
 	}
@@ -1723,6 +1747,9 @@ func TriggerMailboxFetch() *C.char {
 
 //export UploadFile
 func UploadFile(filePathStr *C.char) *C.char {
+	runtime := nodeRuntimeSnapshot()
+	globalHost := runtime.host
+	globalCtx := runtime.ctx
 	if globalHost == nil {
 		return C.CString(`{"error":"Node not started"}`)
 	}
@@ -1759,6 +1786,9 @@ func UploadFile(filePathStr *C.char) *C.char {
 
 //export DownloadFile
 func DownloadFile(manifestCIDStr, keyB64Str, savePathStr *C.char) *C.char {
+	runtime := nodeRuntimeSnapshot()
+	globalHost := runtime.host
+	globalCtx := runtime.ctx
 	if globalHost == nil {
 		return C.CString(`{"error":"Node not started"}`)
 	}
@@ -1802,6 +1832,8 @@ func DownloadFile(manifestCIDStr, keyB64Str, savePathStr *C.char) *C.char {
 
 //export GetPeerConnInfo
 func GetPeerConnInfo(peerIDStr *C.char) *C.char {
+	runtime := nodeRuntimeSnapshot()
+	globalHost := runtime.host
 	type PeerConnInfoResult struct {
 		Type      string `json:"type"` // "direct_quic", "direct_webrtc", "relay", "offline"
 		RelayVia  string `json:"relay_via,omitempty"`
@@ -1841,7 +1873,7 @@ func GetPeerConnInfo(peerIDStr *C.char) *C.char {
 	result := PeerConnInfoResult{Type: "relay"}
 	for _, conn := range conns {
 		addrStr := conn.RemoteMultiaddr().String()
-		
+
 		// Extract IP address from multiaddr (e.g. /ip4/192.168.1.5/udp/...)
 		parts := strings.Split(addrStr, "/")
 		var ipAddr string
@@ -1890,6 +1922,9 @@ func GetPeerConnInfo(peerIDStr *C.char) *C.char {
 
 //export ConnectPeer
 func ConnectPeer(peerIDStr *C.char) *C.char {
+	runtime := nodeRuntimeSnapshot()
+	globalHost := runtime.host
+	globalCtx := runtime.ctx
 	peerIDRaw := C.GoString(peerIDStr)
 	if globalHost == nil || peerIDRaw == "" {
 		return C.CString("Host not initialized or empty Peer ID")
@@ -1924,7 +1959,7 @@ func ConnectPeer(peerIDStr *C.char) *C.char {
 				// Open a stream to verify
 				streamCtx, cancelStream := context.WithTimeout(globalCtx, 5*time.Second)
 				defer cancelStream()
-				if s, errStream := globalHost.NewStream(streamCtx, pinfo.ID, "/p2p-core/msg/1.0.0"); errStream == nil {
+				if s, errStream := globalHost.NewStream(network.WithAllowLimitedConn(streamCtx, "meshsage connection proof"), pinfo.ID, "/p2p-core/msg/1.0.0"); errStream == nil {
 					s.Close()
 				}
 			}
@@ -1951,6 +1986,11 @@ func ConnectPeer(peerIDStr *C.char) *C.char {
 
 	// Run dial in the background so we don't block the UI
 	go func() {
+		// Clear dial backoff for this specific peer to ensure dial is not blocked
+		if s, isSwarm := globalHost.Network().(*swarm.Swarm); isSwarm {
+			s.Backoff().Clear(peerID)
+		}
+
 		// Pre-fetch mailbox coordinates in the background as preflight
 		coreproto.PrefetchMailboxCoords(peerID)
 
@@ -2017,7 +2057,7 @@ func ConnectPeer(peerIDStr *C.char) *C.char {
 			logger.Info().Str("target", peerID.String()).Msg("ConnectPeer: Proactively opening test stream as connection proof...")
 			startStream := time.Now()
 			streamCtx, cancelStream := context.WithTimeout(globalCtx, 5*time.Second)
-			s, errStream := globalHost.NewStream(streamCtx, peerID, "/p2p-core/msg/1.0.0")
+			s, errStream := globalHost.NewStream(network.WithAllowLimitedConn(streamCtx, "meshsage connection proof"), peerID, "/p2p-core/msg/1.0.0")
 			cancelStream()
 
 			if errStream == nil {
@@ -2079,51 +2119,21 @@ func GetSeedNodes() *C.char {
 
 //export GetIceServers
 func GetIceServers() *C.char {
-	var hosts []string
-
-	// 1. Extract hosts from default seeds
-	for _, s := range DefaultSeeds {
-		ma, err := multiaddr.NewMultiaddr(s)
-		if err != nil {
-			continue
-		}
-		if host, ok := extractHostFromMultiaddr(ma); ok {
-			hosts = append(hosts, host)
-		}
+	runtime := nodeRuntimeSnapshot()
+	type iceServer struct {
+		URLs       []string `json:"urls"`
+		Username   string   `json:"username,omitempty"`
+		Credential string   `json:"credential,omitempty"`
 	}
-
-	// 2. Extract hosts from currently connected peers
-	if globalHost != nil {
-		for _, peerID := range globalHost.Network().Peers() {
-			conns := globalHost.Network().ConnsToPeer(peerID)
-			for _, conn := range conns {
-				remoteAddr := conn.RemoteMultiaddr()
-				if host, ok := extractHostFromMultiaddr(remoteAddr); ok {
-					hosts = append(hosts, host)
-				}
-			}
-		}
+	servers := []iceServer{{URLs: []string{"stun:103.127.138.103:3478"}}}
+	for _, creds := range turnCredentialsFromSeeds(context.Background(), runtime.host, DefaultSeeds, iceCredentialCache) {
+		servers = append(servers, iceServer{URLs: creds.URLs, Username: creds.Username, Credential: creds.Credential})
 	}
-
-	// Deduplicate hosts
-	uniqueHosts := make(map[string]bool)
-	var finalHosts []string
-	for _, h := range hosts {
-		if !uniqueHosts[h] {
-			uniqueHosts[h] = true
-			finalHosts = append(finalHosts, h)
-		}
+	b, err := json.Marshal(servers)
+	if err != nil {
+		return C.CString("[]")
 	}
-
-	// Format as a compact JSON string to return
-	var parts []string
-	for _, h := range finalHosts {
-		parts = append(parts, fmt.Sprintf(`{"urls":["stun:%s:3478"]}`, h))
-		parts = append(parts, fmt.Sprintf(`{"urls":["turn:%s:3478"],"username":"meshuser","credential":"meshpass12345"}`, h))
-	}
-
-	jsonStr := "[" + strings.Join(parts, ",") + "]"
-	return C.CString(jsonStr)
+	return C.CString(string(b))
 }
 
 func extractHostFromMultiaddr(ma multiaddr.Multiaddr) (string, bool) {
@@ -2147,6 +2157,9 @@ func extractHostFromMultiaddr(ma multiaddr.Multiaddr) (string, bool) {
 
 //export SetLocalProfile
 func SetLocalProfile(displayNameVal, avatarCIDVal, avatarKeyVal *C.char) {
+	runtime := nodeRuntimeSnapshot()
+	globalHost := runtime.host
+	globalCtx := runtime.ctx
 	if globalHost == nil {
 		return
 	}
@@ -2173,7 +2186,7 @@ func SetLocalProfile(displayNameVal, avatarCIDVal, avatarKeyVal *C.char) {
 
 	// Publish our new profile metadata to the DHT
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(runtime.ctx, 10*time.Second)
 		defer cancel()
 		err := coreproto.PublishProfile(ctx, globalHost, displayName, avatarCID)
 		if err != nil {
@@ -2207,7 +2220,7 @@ func SetLocalProfile(displayNameVal, avatarCIDVal, avatarKeyVal *C.char) {
 		}
 
 		if len(targets) > 0 {
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(runtime.ctx, 15*time.Second)
 			defer cancel()
 			coreproto.BroadcastProfileUpdate(ctx, globalHost, targets, displayName, avatarCID, avatarKey)
 		}
@@ -2249,6 +2262,8 @@ func GetPeerProfile(peerIDVal *C.char) *C.char {
 
 //export ResolveOfflineProfile
 func ResolveOfflineProfile(peerIDVal *C.char) {
+	runtime := nodeRuntimeSnapshot()
+	globalHost := runtime.host
 	if globalHost == nil {
 		return
 	}
@@ -2258,7 +2273,7 @@ func ResolveOfflineProfile(peerIDVal *C.char) {
 		corenet.AllowPeerExplicitly(pid)
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(runtime.ctx, 10*time.Second)
 		defer cancel()
 		name, _, err := coreproto.ResolveProfile(ctx, globalHost, peerID)
 		if err == nil {
@@ -2276,12 +2291,15 @@ func ResolveOfflineProfile(peerIDVal *C.char) {
 	}()
 }
 
-//export DownloadPeerAvatar
-// DownloadPeerAvatar is the user-triggered avatar download.
-// It clears the dedup cache (allowing retry), looks up the peer's CID from DB,
-// and triggers a fresh download. Returns immediately; result fires as profile_updated event.
+// DownloadPeerAvatar is the user-triggered profile/avatar refresh.
+// It resolves current metadata first, then downloads if needed. Returns immediately;
+// results arrive asynchronously through profile_updated events.
 // Returns: "ok" if download started, "no_cid" if no avatar CID known, "error:<msg>" on failure.
+//
+//export DownloadPeerAvatar
 func DownloadPeerAvatar(peerIDVal *C.char) *C.char {
+	runtime := nodeRuntimeSnapshot()
+	globalHost := runtime.host
 	if globalHost == nil {
 		return C.CString("error:node not running")
 	}
@@ -2290,52 +2308,89 @@ func DownloadPeerAvatar(peerIDVal *C.char) *C.char {
 	// Clear dedup cache so this re-download is not blocked.
 	coreproto.ClearAvatarDownloadAttempt(peerID)
 
-	// Look up avatar CID from DB.
-	_, avatarCID, avatarKey, _, err := corestore.GetPeerProfile(peerID)
-	if err != nil || avatarCID == "" || avatarKey == "" {
-		// No CID in DB yet — try resolving from DHT first, then download.
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			
-			// If peer is connected, send a session warmup probe so they send us their profile key share
-			pid, decodeErr := peer.Decode(peerID)
-			if decodeErr == nil && globalHost != nil && len(globalHost.Network().ConnsToPeer(pid)) > 0 {
-				logger.Info().Str("peerID", peerID).Msg("DownloadPeerAvatar: peer is online but key is missing, sending warmup probe to request key")
-				priv := globalHost.Peerstore().PrivKey(globalHost.ID())
-				if priv != nil {
-					coreproto.ProbeSessionWarmup(ctx, globalHost, priv, pid)
-				}
-			}
+	_, previousCID, previousKey, _, _ := corestore.GetPeerProfile(peerID)
+	go func() {
+		ctx, cancel := context.WithTimeout(runtime.ctx, 15*time.Second)
+		defer cancel()
 
-			name, _, resolveErr := coreproto.ResolveProfile(ctx, globalHost, peerID)
-			if resolveErr != nil {
-				logger.Warn().Err(resolveErr).Str("peerID", peerID).Msg("DownloadPeerAvatar: DHT resolve failed")
-				// Fire profile_updated so Dart can show error state.
-				event := map[string]string{"type": "profile_updated", "sender": peerID, "status": "error"}
-				data, _ := json.Marshal(event)
-				eventQueue.Push(string(data))
+		// Explicit refresh must ask the network even when we have a cached image:
+		// the DHT may know a newer signed CID after a missed profile broadcast.
+		name, freshCID, resolveErr := coreproto.ResolveProfileFresh(ctx, globalHost, peerID)
+		if resolveErr != nil {
+			logger.Warn().Err(resolveErr).Str("peerID", peerID).Msg("DownloadPeerAvatar: fresh profile resolve failed; keeping cached profile")
+			// Keep the existing cached image/profile intact. If its file is missing,
+			// still try the last known version using its already shared key.
+			if previousCID != "" && previousKey != "" {
+				coreproto.TriggerAvatarDownload(peerID, previousCID, previousKey)
+			}
+			// Legacy relays cannot authenticate cached profile records, so the
+			// network resolve may fail even while an authenticated mailbox session
+			// with the owner is available. Ask over that existing E2EE session for
+			// its current key; never fall back to public-key sharing or establish a
+			// new session as part of refresh.
+			priv := globalHost.Peerstore().PrivKey(globalHost.ID())
+			if pid, ok := profileRefreshWarmupTarget(peerID, corestore.HasSession(peerID), priv); ok {
+				logger.Info().Str("peerID", peerID).Msg("DownloadPeerAvatar: requesting profile key over existing E2EE session after metadata resolve failure")
+				coreproto.ProbeSessionWarmup(ctx, globalHost, priv, pid)
+			}
+			pushProfileRefreshError(peerID)
+			return
+		}
+		logger.Info().Str("peerID", peerID).Str("name", name).Str("cid", freshCID).Msg("DownloadPeerAvatar: fresh profile metadata resolved")
+
+		_, currentCID, currentKey, _, profileErr := corestore.GetPeerProfile(peerID)
+		if profileErr != nil || currentCID == "" {
+			logger.Warn().Err(profileErr).Str("peerID", peerID).Msg("DownloadPeerAvatar: refreshed profile has no avatar CID")
+			pushProfileRefreshError(peerID)
+			return
+		}
+
+		// A changed public CID can arrive before its E2EE key. Never try the old
+		// key against the new CID; request the key over an existing authenticated
+		// session, which can route through the mailbox without a direct connection.
+		keyMissingForFreshCID := profileKeyUnavailableForFreshCID(previousCID, previousKey, currentCID, currentKey)
+		if keyMissingForFreshCID {
+			priv := globalHost.Peerstore().PrivKey(globalHost.ID())
+			if pid, ok := profileRefreshWarmupTarget(peerID, corestore.HasSession(peerID), priv); ok {
+				logger.Info().Str("peerID", peerID).Msg("DownloadPeerAvatar: requesting missing profile key over existing E2EE session")
+				coreproto.ProbeSessionWarmup(ctx, globalHost, priv, pid)
 				return
 			}
-			logger.Info().Str("peerID", peerID).Str("name", name).Msg("DownloadPeerAvatar: resolved from DHT, now downloading avatar")
-			// Re-read CID from DB after DHT resolve.
-			_, cid2, key2, _, _ := corestore.GetPeerProfile(peerID)
-			if cid2 != "" && key2 != "" {
-				coreproto.TriggerAvatarDownload(peerID, cid2, key2)
-			}
-			// profile_updated fires internally when download completes.
-		}()
-		return C.CString("ok:resolving")
-	}
+			logger.Warn().Str("peerID", peerID).Str("cid", currentCID).Msg("DownloadPeerAvatar: profile key unavailable and no usable E2EE session exists")
+			pushProfileRefreshError(peerID)
+			return
+		}
 
-	// CID is known — trigger download directly.
-	logger.Info().Str("peerID", peerID).Str("cid", avatarCID).Msg("DownloadPeerAvatar: user-triggered download started")
-	coreproto.TriggerAvatarDownload(peerID, avatarCID, avatarKey)
-	return C.CString("ok:downloading")
+		coreproto.TriggerAvatarDownload(peerID, currentCID, currentKey)
+	}()
+	return C.CString("ok:resolving")
+}
+
+func pushProfileRefreshError(peerID string) {
+	event := map[string]string{"type": "profile_updated", "sender": peerID, "status": "error"}
+	data, _ := json.Marshal(event)
+	eventQueue.Push(string(data))
+}
+
+func profileKeyUnavailableForFreshCID(previousCID, previousKey, currentCID, currentKey string) bool {
+	return currentKey == "" || (currentCID != previousCID && currentKey == previousKey)
+}
+
+func profileRefreshWarmupTarget(peerID string, hasSession bool, priv crypto.PrivKey) (peer.ID, bool) {
+	if !hasSession || priv == nil {
+		return "", false
+	}
+	pid, err := peer.Decode(peerID)
+	if err != nil {
+		return "", false
+	}
+	return pid, true
 }
 
 //export SendProfileKeyShare
 func SendProfileKeyShare(peerIDVal *C.char) *C.char {
+	runtime := nodeRuntimeSnapshot()
+	globalHost := runtime.host
 	if globalHost == nil {
 		return C.CString("Node not running")
 	}
@@ -2345,7 +2400,7 @@ func SendProfileKeyShare(peerIDVal *C.char) *C.char {
 		return C.CString("Invalid peer ID: " + err.Error())
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(runtime.ctx, 10*time.Second)
 	defer cancel()
 
 	err = coreproto.SendProfileKeyShare(ctx, globalHost, pid)
@@ -2357,6 +2412,8 @@ func SendProfileKeyShare(peerIDVal *C.char) *C.char {
 
 //export BroadcastProfileUpdate
 func BroadcastProfileUpdate(targetsCSV, displayNameVal, avatarCIDVal, avatarKeyVal *C.char) {
+	runtime := nodeRuntimeSnapshot()
+	globalHost := runtime.host
 	if globalHost == nil {
 		return
 	}
@@ -2365,12 +2422,20 @@ func BroadcastProfileUpdate(targetsCSV, displayNameVal, avatarCIDVal, avatarKeyV
 	avatarCID := C.GoString(avatarCIDVal)
 	avatarKey := C.GoString(avatarKeyVal)
 
-	ctx := context.Background()
-	coreproto.BroadcastProfileUpdate(ctx, globalHost, targets, displayName, avatarCID, avatarKey)
+	// Keep the FFI call non-blocking. The protocol send is bounded and waits for
+	// completion, so its context must be owned by this goroutine rather than the
+	// caller that returns immediately to Dart.
+	go func() {
+		ctx, cancel := context.WithTimeout(runtime.ctx, 15*time.Second)
+		defer cancel()
+		coreproto.BroadcastProfileUpdate(ctx, globalHost, targets, displayName, avatarCID, avatarKey)
+	}()
 }
 
 //export RegisterFCMToken
 func RegisterFCMToken(tokenStr, fcmServicePubKeyB64Str *C.char) *C.char {
+	runtime := nodeRuntimeSnapshot()
+	globalHost := runtime.host
 	if globalHost == nil {
 		return C.CString("Error: Node not started")
 	}
@@ -2458,41 +2523,65 @@ func RegisterFCMToken(tokenStr, fcmServicePubKeyB64Str *C.char) *C.char {
 
 	regRequestBytes, _ := json.Marshal(regRequest)
 
-	// 8. Open stream to all seed Dedicated Relays to broadcast registration
-	var succeededRelays []string
-
-	for _, s := range DefaultSeeds {
-		ma, err := multiaddr.NewMultiaddr(s)
-		if err != nil {
-			continue
+	// 8. Open stream asynchronously to all connected peers to broadcast registration
+	go func() {
+		// Wait up to 30 seconds for at least one peer to be connected
+		var connected bool
+		for i := 0; i < 30; i++ {
+			if len(globalHost.Network().Peers()) > 0 {
+				connected = true
+				break
+			}
+			if !waitForNodeContext(runtime.ctx, time.Second) {
+				return
+			}
 		}
-		pinfo, err := peer.AddrInfoFromP2pAddr(ma)
-		if err != nil {
-			continue
+
+		if !connected {
+			// Failed to find any peers, aborting background registration
+			eventQueue.Push(`{"event":"fcm_status", "status":"failed", "error":"Timeout waiting for node to connect to peers"}`)
+			return
 		}
 
-		dialCtx, cancel := context.WithTimeout(globalCtx, 4*time.Second)
-		// Ensure relay address is in the peerstore
-		globalHost.Peerstore().AddAddrs(pinfo.ID, pinfo.Addrs, 5*time.Minute)
-		corenet.AllowPeerExplicitly(pinfo.ID)
+		// Try sending to all connected peers that support FCM registration (Dedicated Relays)
+		var succeeded bool
+		for _, p := range globalHost.Network().Peers() {
+			// Check if peer is a Dedicated Relay by checking supported protocols
+			protos, err := globalHost.Peerstore().GetProtocols(p)
+			if err != nil {
+				continue
+			}
 
-		// Connect and send
-		if errConnect := globalHost.Connect(dialCtx, *pinfo); errConnect == nil {
-			sStream, errStream := globalHost.NewStream(dialCtx, pinfo.ID, protocol.ID(coreproto.FCMRegisterProtocolID))
+			isRelay := false
+			for _, pr := range protos {
+				if string(pr) == coreproto.FCMRegisterProtocolID {
+					isRelay = true
+					break
+				}
+			}
+
+			if !isRelay {
+				continue // Skip regular clients
+			}
+
+			dialCtx, cancel := context.WithTimeout(runtime.ctx, 4*time.Second)
+			sStream, errStream := globalHost.NewStream(network.WithAllowLimitedConn(dialCtx, "meshsage FCM registration"), p, protocol.ID(coreproto.FCMRegisterProtocolID))
 			if errStream == nil {
 				_, _ = sStream.Write(regRequestBytes)
 				sStream.Close()
-				succeededRelays = append(succeededRelays, pinfo.ID.String())
+				succeeded = true
 			}
+			cancel()
 		}
-		cancel()
-	}
 
-	if len(succeededRelays) == 0 {
-		return C.CString("Error: Failed to register with any active Dedicated Relay")
-	}
+		if succeeded {
+			eventQueue.Push(`{"event":"fcm_status", "status":"success"}`)
+		} else {
+			eventQueue.Push(`{"event":"fcm_status", "status":"failed", "error":"All connected relays rejected the FCM registration"}`)
+		}
+	}()
 
-	return C.CString("Success: Registered with relays: " + strings.Join(succeededRelays, ", "))
+	return C.CString("Success: FCM registration scheduled in background")
 }
 
 func main() {

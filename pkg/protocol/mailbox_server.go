@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,9 +36,11 @@ func handleMailboxStream(h host.Host, s network.Stream) {
 	}
 
 	defer s.Close()
+	_ = s.SetDeadline(time.Now().Add(10 * time.Second))
 	buf := bufio.NewReader(s)
-	line, err := buf.ReadString('\n')
+	line, err := readBoundedLine(buf, MaxMessageSize+8192)
 	if err != nil {
+		_, _ = s.Write([]byte("ERROR_TOO_LARGE\n"))
 		return
 	}
 	AddBytesRecv(len(line))
@@ -118,7 +121,7 @@ func handleMailboxStream(h host.Host, s network.Stream) {
 			}
 
 			// Anti-Spam Check: Verify sender is registered by checking if they have active pre-keys
-			if corestore.GetPreKeyCount(senderPeerID.String()) == 0 {
+			if !corestore.HasPreKeysByOwner(senderPeerID.String()) {
 				logger.Warn().Str("sender", senderPeerID.String()).Msg("REJECTED: Sender has no registered pre-keys on this relay")
 				s.Write([]byte("ERROR_SENDER_UNREGISTERED\n"))
 				return
@@ -146,47 +149,87 @@ func handleMailboxStream(h host.Host, s network.Stream) {
 		s.Write([]byte("OK\n"))
 	case "FETCH":
 		coord := parts[1]
-		useACK := len(parts) >= 3 && parts[2] == "ACK"
-		logger.Debug().Str("coord", coord).Bool("useACK", useACK).Msg("Incoming FETCH request")
-		messages, err := corestore.GetMailboxMessages(coord)
-		if err != nil {
-			s.Write([]byte("ERROR\n"))
+		if coord != GetMailboxCoordinate(senderID) {
+			_, _ = s.Write([]byte("ERROR_UNAUTHORIZED\n"))
 			return
 		}
-
+		useACK := len(parts) >= 3 && parts[2] == "ACK"
+		paged := len(parts) == 4 && useACK && strings.HasPrefix(parts[3], "AFTER=")
+		var afterID int64
+		if paged {
+			var err error
+			afterID, err = strconv.ParseInt(strings.TrimPrefix(parts[3], "AFTER="), 10, 64)
+			if err != nil || afterID < 0 {
+				_, _ = s.Write([]byte("ERROR_INVALID_CURSOR\n"))
+				return
+			}
+		} else if len(parts) > 3 || (len(parts) == 3 && !useACK) {
+			_, _ = s.Write([]byte("ERROR_INVALID_FETCH\n"))
+			return
+		}
+		messages, err := corestore.GetMailboxMessageBatchAfter(coord, afterID, 200)
+		if err != nil {
+			_, _ = s.Write([]byte("ERROR\n"))
+			return
+		}
+		snapshot := make(map[string]bool, len(messages))
 		for _, msg := range messages {
 			response := fmt.Sprintf("MSG %s %s %s\n", msg.MsgHash, msg.SenderPubkey, msg.Payload)
-			s.Write([]byte(response))
+			if paged {
+				response = fmt.Sprintf("MSG %s %s %s %d\n", msg.MsgHash, msg.SenderPubkey, msg.Payload, msg.ID)
+			}
+			if _, err := s.Write([]byte(response)); err != nil {
+				return
+			}
 			AddBytesSent(len(response))
+			snapshot[msg.MsgHash] = true
 		}
-		doneMsg := "DONE\n"
-		s.Write([]byte(doneMsg))
-		AddBytesSent(len(doneMsg))
-
-		if !useACK {
-			// Legacy client compatibility: immediately purge message database
-			for _, msg := range messages {
-				BroadcastClusterEvent(context.Background(), ClusterEvent{Type: "MAILBOX_PURGE", Hash: msg.MsgHash})
+		done := "DONE\n"
+		if paged {
+			var lastID int64
+			if len(messages) > 0 {
+				lastID = messages[len(messages)-1].ID
 			}
-			corestore.ClearMailboxMessages(coord)
-			logger.Debug().Int("count", len(messages)).Str("coord", coord).Msg("Mailbox cleared immediately (legacy client)")
-		} else {
-			// Wait for ACK from the client to confirm successful receipt before clearing
-			_ = s.SetReadDeadline(time.Now().Add(5 * time.Second))
-			reader := bufio.NewReader(s)
-			ack, errRead := reader.ReadString('\n')
-			if errRead == nil {
-				AddBytesRecv(len(ack))
+			done = fmt.Sprintf("DONE %d\n", lastID)
+		}
+		if _, err := s.Write([]byte(done)); err != nil {
+			return
+		}
+		AddBytesSent(len(done))
+		accepted := snapshot
+		if useACK {
+			_ = s.SetReadDeadline(time.Now().Add(30 * time.Second))
+			ack, err := readBoundedLine(buf, 200*128+16)
+			if err != nil {
+				return
 			}
-			if errRead == nil && strings.TrimSpace(ack) == "ACK" {
-				for _, msg := range messages {
-					BroadcastClusterEvent(context.Background(), ClusterEvent{Type: "MAILBOX_PURGE", Hash: msg.MsgHash})
+			AddBytesRecv(len(ack))
+			fields := strings.Fields(ack)
+			if len(fields) == 0 {
+				return
+			}
+			if fields[0] == "ACK_NONE" {
+				return
+			}
+			if fields[0] != "ACK" {
+				return
+			}
+			if len(fields) > 1 {
+				accepted = make(map[string]bool)
+				for _, hash := range fields[1:] {
+					if !snapshot[hash] {
+						return
+					}
+					accepted[hash] = true
 				}
-				corestore.ClearMailboxMessages(coord)
-				logger.Debug().Int("count", len(messages)).Str("coord", coord).Msg("Mailbox cleared after fetch confirmed with ACK")
-			} else {
-				logger.Warn().Err(errRead).Str("coord", coord).Str("ack", ack).Msg("Mailbox fetch: client failed to send ACK or timeout occurred. Messages retained on relay.")
 			}
+		}
+		// Purge only the acknowledged snapshot. New arrivals stay queued.
+		for hash := range accepted {
+			if err := corestore.DeleteMailboxMessageByHash(hash); err != nil {
+				continue
+			}
+			BroadcastClusterEvent(context.Background(), ClusterEvent{Type: "MAILBOX_PURGE", Hash: hash})
 		}
 	}
 }

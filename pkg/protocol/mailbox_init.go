@@ -83,13 +83,15 @@ func SetupMailbox(h host.Host, isClientOnly bool) {
 }
 
 func handleNotifyStream(s network.Stream) {
+	_ = s.SetReadDeadline(time.Now().Add(5 * time.Second))
 	scanner := bufio.NewScanner(s)
 	if scanner.Scan() {
 		coord := strings.TrimSpace(scanner.Text())
-		if coord == "" {
+		if coord != GetMailboxCoordinate(s.Conn().RemotePeer()) {
 			s.Close()
 			return
 		}
+		_ = s.SetReadDeadline(time.Time{})
 
 		notifyMutex.Lock()
 		if old, ok := notifyRegistry[coord]; ok {
@@ -116,7 +118,7 @@ func handleNotifyStream(s network.Stream) {
 
 func SubscribeNotifications(ctx context.Context, h host.Host, relayID peer.ID, statusChan chan<- bool) {
 	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	s, err := h.NewStream(dialCtx, relayID, protocol.ID(NotifyProtocolID))
+	s, err := openMeshsageStream(dialCtx, h, relayID, protocol.ID(NotifyProtocolID))
 	cancel()
 	if err != nil {
 		if statusChan != nil {

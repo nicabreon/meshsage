@@ -5,8 +5,11 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -23,9 +26,12 @@ import (
 )
 
 type GroupMessage struct {
-	SenderID  string `json:"sender_id"`
-	Payload   string `json:"payload"`
-	Signature string `json:"signature"` // Sender's signature over payload + sender_id
+	GroupID          string `json:"group_id"`
+	SenderID         string `json:"sender_id"`
+	Payload          string `json:"payload"`
+	Signature        string `json:"signature"`
+	CommandID        string `json:"command_id,omitempty"`
+	CommandTimestamp int64  `json:"command_timestamp,omitempty"`
 }
 
 type GroupSession struct {
@@ -45,7 +51,16 @@ var (
 	greqLastSent  = make(map[string]time.Time) // groupID → last GREQ sent time
 	greqRateMutex sync.Mutex
 	greqCooldown  = 30 * time.Second
+
+	groupOutboxWorkers  = make(map[string]*groupOutboxWorker)
+	groupOutboxWorkerMu sync.Mutex
 )
+
+const groupOutboxRetryInterval = 20 * time.Second
+
+type groupOutboxWorker struct {
+	ctx context.Context
+}
 
 // ---------------------------------------------------------------------------
 // PENDING MESSAGE BUFFER
@@ -155,14 +170,46 @@ func checkAndMarkProcessed(signature string) bool {
 
 // JoinGroup is deprecated. Replaced by JoinGroupProper to support metadata governance.
 func JoinGroup(ctx context.Context, h host.Host, priv crypto.PrivKey, groupID string, members []string) error {
+	if h == nil || priv == nil {
+		return fmt.Errorf("group host identity unavailable")
+	}
 	// Replaced by JoinGroupProper. We keep this empty or delegate to it with default values for compatibility.
 	alias := "@" + groupID
-	signature := ""
-	return JoinGroupProper(ctx, h, priv, groupID, alias, h.ID().String(), "SECURE", signature, time.Now().Unix(), members)
+	created := time.Now().Unix()
+	sig, err := priv.Sign(GroupMetadataSigningData(groupID, alias, h.ID().String(), "SECURE", created))
+	if err != nil {
+		return err
+	}
+	return JoinGroupProper(ctx, h, priv, groupID, alias, h.ID().String(), "SECURE", base64.StdEncoding.EncodeToString(sig), created, members)
 }
 
 // JoinGroupProper joins a GossipSub topic, initializes Group Metadata/Members, and sets up keys
 func JoinGroupProper(ctx context.Context, h host.Host, priv crypto.PrivKey, groupID, groupAlias, creatorID, groupType, signature string, createdAt int64, members []string) error {
+	return joinGroupProper(ctx, h, priv, groupID, groupAlias, creatorID, groupType, signature, createdAt, members, true)
+}
+
+func joinGroupProper(ctx context.Context, h host.Host, priv crypto.PrivKey, groupID, groupAlias, creatorID, groupType, signature string, createdAt int64, members []string, emitUpdate bool) error {
+	if h == nil || priv == nil {
+		return fmt.Errorf("group host identity unavailable")
+	}
+	meta := corestore.GroupMetadata{GroupID: groupID, GroupAlias: groupAlias, CreatorID: creatorID, GroupType: groupType, Signature: signature, CreatedAt: createdAt}
+	if err := VerifyGroupMetadata(h, meta); err != nil {
+		return err
+	}
+	if groupType == "SECURE" && h.ID().String() != creatorID {
+		invited := false
+		for _, member := range members {
+			if member == h.ID().String() {
+				invited = true
+			}
+		}
+		if !invited {
+			return fmt.Errorf("local peer is not an invited member")
+		}
+	}
+	stateLock := getSessionLock("group-state:" + groupID)
+	stateLock.Lock()
+	defer stateLock.Unlock()
 	groupsMutex.Lock()
 	defer groupsMutex.Unlock()
 
@@ -187,57 +234,54 @@ func JoinGroupProper(ctx context.Context, h host.Host, priv crypto.PrivKey, grou
 		return err
 	}
 
-	// 3. Save group metadata to local SQLite
-	if createdAt == 0 {
-		createdAt = time.Now().Unix()
-	}
-	meta := corestore.GroupMetadata{
-		GroupID:    groupID,
-		GroupAlias: groupAlias,
-		CreatorID:  creatorID,
-		GroupType:  groupType,
-		CreatedAt:  createdAt,
-		Signature:  signature,
-	}
-	_ = corestore.SaveGroupMetadata(meta)
-
-	// 4. Save members and roles to local SQLite
+	// Commit metadata, membership and a new local key together before sharing.
 	myID := h.ID().String()
-	for _, m := range members {
+	memberSet := map[string]bool{myID: true, creatorID: true}
+	for _, member := range members {
+		if _, err := peer.Decode(member); err != nil {
+			sub.Cancel()
+			_ = topic.Close()
+			return fmt.Errorf("invalid group member: %w", err)
+		}
+		memberSet[member] = true
+	}
+	memberRecords := make([]corestore.GroupMemberV2, 0, len(memberSet))
+	for member := range memberSet {
 		role := "MEMBER"
-		if m == creatorID {
+		if member == creatorID {
 			role = "CREATOR"
 		}
-		_ = corestore.AddGroupMemberV2(groupID, m, role)
+		memberRecords = append(memberRecords, corestore.GroupMemberV2{PeerID: member, Role: role})
 	}
-	// Ensure self is in the member list
-	myRole := "MEMBER"
-	if myID == creatorID {
-		myRole = "CREATOR"
-	}
-	_ = corestore.AddGroupMemberV2(groupID, myID, myRole)
-
-	// Ensure group creator is registered to group_members_v2
-	if creatorID != "" {
-		_ = corestore.AddGroupMemberV2(groupID, creatorID, "CREATOR")
-	}
-
-	// 5. Initialize/Share keys ONLY if it's a SECURE group
+	var newLocalKey []byte
 	if groupType == "SECURE" {
-		localKey, err := corestore.GetGroupLocalKey(groupID)
-		if err != nil {
-			localKey = make([]byte, 32)
-			rand.Read(localKey)
-			_ = corestore.SaveGroupLocalKey(groupID, localKey)
+		existingKey, err := corestore.GetGroupLocalKey(groupID)
+		if errors.Is(err, sql.ErrNoRows) {
+			newLocalKey = make([]byte, 32)
+			if _, err := rand.Read(newLocalKey); err != nil {
+				sub.Cancel()
+				_ = topic.Close()
+				return err
+			}
+		} else if err != nil {
+			sub.Cancel()
+			_ = topic.Close()
+			return err
+		} else if len(existingKey) != 32 {
+			sub.Cancel()
+			_ = topic.Close()
+			return fmt.Errorf("invalid group local key length")
 		}
-
-		if creatorID != myID {
-			go shareKeyWithMember(ctx, h, priv, groupID, creatorID, localKey)
-		}
-
-		for _, m := range members {
-			if m != myID && m != creatorID {
-				go shareKeyWithMember(ctx, h, priv, groupID, m, localKey)
+	}
+	if err := corestore.SaveJoinedGroup(meta, memberRecords, newLocalKey); err != nil {
+		sub.Cancel()
+		_ = topic.Close()
+		return err
+	}
+	if groupType == "SECURE" {
+		for member := range memberSet {
+			if member != myID {
+				go shareKeyWithMember(ctx, h, priv, groupID, member, nil)
 			}
 		}
 	}
@@ -248,47 +292,104 @@ func JoinGroupProper(ctx context.Context, h host.Host, priv crypto.PrivKey, grou
 		Host:  h,
 	}
 	activeGroups[groupID] = session
+	startGroupOutboxWorker(ctx, h, groupID)
+	if emitUpdate {
+		emitGroupUpdated(groupID, myID, "JOIN", "", time.Now().UnixNano())
+	}
 
 	// 6. Start listener goroutine
 	go listenGroupMessages(ctx, session, groupID)
 
 	logger.Displayf("[Group] Successfully joined room: %s (%s, %s) with %d members\n",
-		groupAlias, groupType, groupID[:8], len(members))
+		groupAlias, groupType, FormatPeerID(groupID), len(members))
 	return nil
 }
 
-func shareKeyWithMember(ctx context.Context, h host.Host, priv crypto.PrivKey, groupID, memberID string, key []byte) {
-	bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+func groupKeySharePayload(h host.Host, groupID, memberID string) (string, error) {
+	stateLock := getSessionLock("group-state:" + groupID)
+	stateLock.Lock()
+	defer stateLock.Unlock()
+	if h == nil || !isGroupMember(groupID, h.ID().String()) || !isGroupMember(groupID, memberID) {
+		return "", fmt.Errorf("group key sharing requires current membership")
+	}
+	meta, err := corestore.LoadGroupMetadata(groupID)
+	if err != nil || meta.GroupType != "SECURE" {
+		return "", fmt.Errorf("secure group not found")
+	}
+	key, err := corestore.GetGroupLocalKey(groupID)
+	if err != nil {
+		return "", err
+	}
+	if len(key) != 32 {
+		return "", fmt.Errorf("invalid group key length")
+	}
+	// Historical keys may predate the recipient's membership. Share only the
+	// current key; recipients retain their own authorized historical keys.
+	return "GKEY:" + groupID + ":" + base64.StdEncoding.EncodeToString(key), nil
+}
 
+// BuildGroupInvitation snapshots current membership and its key together. A
+// concurrent revocation must never give an invitation the post-revocation key.
+func BuildGroupInvitation(h host.Host, groupID, memberID string) (string, error) {
+	if h == nil {
+		return "", fmt.Errorf("group host unavailable")
+	}
+	lock := getSessionLock("group-state:" + groupID)
+	lock.Lock()
+	defer lock.Unlock()
+	meta, err := corestore.LoadGroupMetadata(groupID)
+	if err != nil {
+		return "", err
+	}
+	if meta.CreatorID != h.ID().String() || !isGroupMember(groupID, h.ID().String()) || !isGroupMember(groupID, memberID) {
+		return "", fmt.Errorf("group invitation requires creator and current recipient membership")
+	}
+	if err := VerifyGroupMetadata(h, meta); err != nil {
+		return "", err
+	}
+	members, err := corestore.GetGroupMembersV2(groupID)
+	if err != nil {
+		return "", err
+	}
+	memberIDs := make([]string, 0, len(members))
+	for _, member := range members {
+		memberIDs = append(memberIDs, member.PeerID)
+	}
+	var encodedKey string
+	if meta.GroupType == "SECURE" {
+		key, err := corestore.GetGroupLocalKey(groupID)
+		if err != nil {
+			return "", err
+		}
+		if len(key) != 32 {
+			return "", fmt.Errorf("invalid group local key length")
+		}
+		encodedKey = base64.StdEncoding.EncodeToString(key)
+	}
+	payload, err := json.Marshal(struct {
+		Meta    corestore.GroupMetadata `json:"meta"`
+		Members []string                `json:"members"`
+		GKey    string                  `json:"gkey"`
+	}{meta, memberIDs, encodedKey})
+	if err != nil {
+		return "", err
+	}
+	return "GINVITE:" + string(payload), nil
+}
+
+func shareKeyWithMember(ctx context.Context, h host.Host, priv crypto.PrivKey, groupID, memberID string, key []byte) {
 	target, err := peer.Decode(memberID)
 	if err != nil {
 		return
 	}
-
-	logger.Debug().Msgf("[GROUP HANDSHAKE] Sharing our local key for group %s with member %s via Double Ratchet...", groupID, FormatPeerID(memberID))
-
-	// Load history of local keys
-	var keyB64s []string
-	history, errHist := corestore.GetGroupLocalKeyHistory(groupID)
-	if errHist == nil && len(history) > 0 {
-		for _, k := range history {
-			keyB64s = append(keyB64s, base64.StdEncoding.EncodeToString(k))
-		}
-	} else {
-		// Fallback to the single key
-		keyB64s = []string{base64.StdEncoding.EncodeToString(key)}
+	payload, err := groupKeySharePayload(h, groupID, memberID)
+	if err != nil {
+		return
 	}
-
-	// Join the base64 keys with commas
-	payload := strings.Join(keyB64s, ",")
-	shareMsg := fmt.Sprintf("GKEY:%s:%s", groupID, payload)
-
-	_, errSend := SendMessage(bgCtx, h, priv, target, shareMsg)
-	if errSend != nil {
-		logger.Error().Err(errSend).Str("group", groupID).Str("member", memberID).Msg("[GROUP HANDSHAKE] Failed to share group key")
-	} else {
-		logger.Debug().Str("group", groupID).Str("member", memberID).Msg("[GROUP HANDSHAKE] Group key shared successfully")
+	bgCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if _, err := SendMessage(bgCtx, h, priv, target, payload); err != nil {
+		logger.Warn().Err(err).Str("group", groupID).Msg("Failed to share group key")
 	}
 }
 
@@ -310,6 +411,9 @@ func shouldSendGREQ(groupID string) bool {
 // to share their current group key. Called when a new member joins and has no keys yet.
 // Rate-limited via shouldSendGREQ to prevent GREQ spam storms.
 func sendGroupKeyRequest(ctx context.Context, h host.Host, groupID string) {
+	if h == nil || !isGroupMember(groupID, h.ID().String()) {
+		return
+	}
 	if !shouldSendGREQ(groupID) {
 		logger.Debug().Str("group", groupID).Msg("[GREQ] Rate-limited: skipping duplicate key request")
 		return
@@ -350,28 +454,28 @@ func sendGroupKeyRequest(ctx context.Context, h host.Host, groupID string) {
 }
 
 // decryptGroupMsg handles key ratchet (backward history and forward look-ahead) to decrypt secure group messages.
-func decryptGroupMsg(meta corestore.GroupMetadata, gMsg GroupMessage) (string, error) {
+func decryptGroupMsg(meta corestore.GroupMetadata, gMsg GroupMessage) (string, []byte, error) {
 	if meta.GroupType != "SECURE" {
-		return gMsg.Payload, nil
+		return gMsg.Payload, nil, nil
 	}
 
 	senderKey, err := corestore.GetGroupSenderKey(meta.GroupID, gMsg.SenderID)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 
 	decrypted := false
 	var plaintext string
+	var nextSenderKey []byte
 
 	// 1. Try decrypting using active key
 	plaintext, err = corecrypto.DecryptMessage(senderKey, gMsg.Payload)
 	if err == nil {
 		decrypted = true
-		// Rotate sender key in our DB
+		// Compute the next sender key, but persist it only with the message.
 		hKDF := hmac.New(sha256.New, senderKey)
 		hKDF.Write([]byte("GROUP_RATCHET"))
-		nextSenderKey := hKDF.Sum(nil)
-		corestore.SaveGroupSenderKey(meta.GroupID, gMsg.SenderID, nextSenderKey)
+		nextSenderKey = hKDF.Sum(nil)
 	} else {
 		// 2. Try backward check: check historical keys
 		historyKeys, _ := corestore.GetGroupSenderKeyHistory(meta.GroupID, gMsg.SenderID)
@@ -399,8 +503,7 @@ func decryptGroupMsg(meta corestore.GroupMetadata, gMsg GroupMessage) (string, e
 					// Update active key to new forward key + rotate once for next message
 					hKDF2 := hmac.New(sha256.New, tempKey)
 					hKDF2.Write([]byte("GROUP_RATCHET"))
-					nextSenderKey := hKDF2.Sum(nil)
-					corestore.SaveGroupSenderKey(meta.GroupID, gMsg.SenderID, nextSenderKey)
+					nextSenderKey = hKDF2.Sum(nil)
 					break
 				}
 			}
@@ -408,74 +511,105 @@ func decryptGroupMsg(meta corestore.GroupMetadata, gMsg GroupMessage) (string, e
 	}
 
 	if !decrypted {
-		return "", fmt.Errorf("decryption failed (Key mismatch)")
+		return "", nil, fmt.Errorf("decryption failed (Key mismatch)")
 	}
-	return plaintext, nil
+	return plaintext, nextSenderKey, nil
 }
 
 // decryptAndDispatchGroupMsg handles decryption + callback for a single group message.
 // Used by both the live listener and the pending-message flusher.
-func decryptAndDispatchGroupMsg(ctx context.Context, session *GroupSession, groupID string, gMsg GroupMessage) {
-	meta, errLoad := corestore.LoadGroupMetadata(groupID)
-	if errLoad != nil {
-		return
+func verifyGroupMessage(h host.Host, groupID string, gMsg GroupMessage, requireMember bool) error {
+	if groupID == "" || gMsg.GroupID != groupID || gMsg.Signature == "" || len(gMsg.Payload) > MaxMessageSize {
+		return fmt.Errorf("missing or mismatched group signature fields")
 	}
-
-	plaintext, err := decryptGroupMsg(meta, gMsg)
+	sender, err := peer.Decode(gMsg.SenderID)
 	if err != nil {
-		logger.Error().Msgf("[Group %s] Failed to decrypt message from %s: %s", meta.GroupAlias, FormatPeerID(gMsg.SenderID), err.Error())
-
-		// Actively request keys via GREQ on decryption failure so we can recover
-		if meta.GroupType == "SECURE" {
-			go sendGroupKeyRequest(ctx, session.Host, groupID)
-		}
-		return
+		return err
 	}
+	pub, err := senderPublicKey(h, sender)
+	if err != nil {
+		return err
+	}
+	sig, err := base64.StdEncoding.DecodeString(gMsg.Signature)
+	if err != nil {
+		return err
+	}
+	signingData := GroupMessageSigningData(groupID, gMsg.Payload, gMsg.SenderID)
+	if strings.HasPrefix(gMsg.Payload, "GCMD:") {
+		commandID, err := hex.DecodeString(gMsg.CommandID)
+		if err != nil || len(commandID) != 16 || strings.ToLower(gMsg.CommandID) != gMsg.CommandID {
+			return fmt.Errorf("missing or invalid group command ID")
+		}
+		if gMsg.CommandTimestamp < time.Now().Add(-7*24*time.Hour).UnixNano() || gMsg.CommandTimestamp > time.Now().Add(time.Minute).UnixNano() {
+			return fmt.Errorf("group command timestamp outside accepted window")
+		}
+		signingData = GroupControlSigningData(groupID, gMsg.Payload, gMsg.SenderID, gMsg.CommandID, gMsg.CommandTimestamp)
+	}
+	valid, err := pub.Verify(signingData, sig)
+	if err != nil || !valid {
+		return fmt.Errorf("invalid group message signature")
+	}
+	if requireMember && !isGroupMember(groupID, gMsg.SenderID) {
+		return fmt.Errorf("sender is not a group member")
+	}
+	return nil
+}
 
-	// Verify signature
-	if gMsg.Signature != "" {
-		sID, _ := peer.Decode(gMsg.SenderID)
-		pubKey, err := sID.ExtractPublicKey()
-		if err == nil {
-			dataToVerify := []byte(gMsg.Payload + gMsg.SenderID)
-			sigBytes, _ := base64.StdEncoding.DecodeString(gMsg.Signature)
-			valid, _ := pubKey.Verify(dataToVerify, sigBytes)
-			if !valid {
-				logger.Warn().Msgf("[Group Warning] REJECTED: Invalid signature from %s in group %s", FormatPeerID(gMsg.SenderID), meta.GroupAlias)
-				return
+func decryptAndDispatchGroupMsg(ctx context.Context, session *GroupSession, groupID string, gMsg GroupMessage) bool {
+	return dispatchGroupMessage(ctx, session, groupID, gMsg, "")
+}
+
+func dispatchGroupMessage(ctx context.Context, session *GroupSession, groupID string, gMsg GroupMessage, msgHash string) bool {
+	var h host.Host
+	if session != nil {
+		h = session.Host
+	}
+	if err := verifyGroupMessage(h, groupID, gMsg, true); err != nil {
+		return false
+	}
+	meta, err := corestore.LoadGroupMetadata(groupID)
+	if err != nil {
+		return false
+	}
+	lock := getSessionLock("group:" + groupID + ":" + gMsg.SenderID)
+	lock.Lock()
+	defer lock.Unlock()
+	dedup := groupID + ":" + gMsg.Signature
+	processedMutex.Lock()
+	duplicate := processedMessages[dedup]
+	processedMutex.Unlock()
+	if duplicate {
+		return true
+	}
+	plaintext, nextSenderKey, err := decryptGroupMsg(meta, gMsg)
+	if err != nil {
+		if meta.GroupType == "SECURE" {
+			bufferPendingMessage(groupID, gMsg.SenderID, pendingGroupMsg{receivedAt: time.Now(), gMsg: gMsg, ctx: ctx, session: session, groupID: groupID})
+			if h != nil {
+				go sendGroupKeyRequest(ctx, h, groupID)
 			}
 		}
+		return false
 	}
-
+	msgID := fmt.Sprintf("gr-%x", sha256.Sum256([]byte(dedup)))[:16]
+	if msgHash == "" {
+		msgHash = dedup
+	}
+	inserted, err := corestore.SaveReceivedGroupMessage(gMsg.SenderID, groupID, plaintext, msgID, msgHash, "group", "unread", 0, nextSenderKey)
+	if err != nil {
+		return false
+	}
+	checkAndMarkProcessed(dedup)
+	if !inserted {
+		return true
+	}
 	ts := time.Now().Format("02/01 15:04:05")
-
-	msgID := ""
-	if gMsg.Signature != "" {
-		msgID = fmt.Sprintf("gr-%x", sha256.Sum256([]byte(gMsg.Signature)))[:8]
-	} else {
-		msgID = fmt.Sprintf("gr-%x", sha256.Sum256([]byte(gMsg.Payload+gMsg.SenderID+ts)))[:8]
-	}
-
-	logger.Displayf("\033[92m[%s] [Group %s] %s: %s\033[0m\n", ts, meta.GroupAlias, FormatSender(gMsg.SenderID), plaintext)
-	TrackMsgRecv() // Track incoming message
-	
-	// Save to local SQLite messages database
-	sigOrHash := gMsg.Signature
-	if sigOrHash == "" {
-		sigOrHash = fmt.Sprintf("%x", sha256.Sum256([]byte(gMsg.Payload+gMsg.SenderID+ts)))
-	}
-	_ = corestore.SaveMessage(gMsg.SenderID, groupID, plaintext, msgID, sigOrHash, "group", "unread", 0)
-
+	TrackMsgRecv()
+	logger.Displayf("[%s] [Group %s] %s: %s\n", ts, meta.GroupAlias, FormatSender(gMsg.SenderID), plaintext)
 	if MessageCallback != nil {
-		MessageCallback(MessageEvent{
-			Type:      "group",
-			MsgID:     msgID,
-			Timestamp: ts,
-			Sender:    gMsg.SenderID,
-			GroupID:   groupID,
-			Content:   plaintext,
-		})
+		MessageCallback(MessageEvent{Type: "group", MsgID: msgID, Timestamp: ts, Sender: gMsg.SenderID, GroupID: groupID, Content: plaintext})
 	}
+	return true
 }
 
 func listenGroupMessages(ctx context.Context, session *GroupSession, groupID string) {
@@ -498,8 +632,7 @@ func listenGroupMessages(ctx context.Context, session *GroupSession, groupID str
 			continue
 		}
 
-		// Skip duplicate processing
-		if checkAndMarkProcessed(gMsg.Signature) {
+		if err := verifyGroupMessage(session.Host, groupID, gMsg, !strings.HasPrefix(gMsg.Payload, "GCMD:")); err != nil {
 			continue
 		}
 
@@ -553,12 +686,25 @@ func isDirectlyConnected(h host.Host, target peer.ID) bool {
 
 // SendGroupMessage publishes a message to the group using E2EE (SECURE) or Plaintext (UNSECURE)
 func SendGroupMessage(ctx context.Context, h host.Host, groupID string, message string) error {
+	if h == nil {
+		return fmt.Errorf("group host unavailable")
+	}
+	stateLock := getSessionLock("group-state:" + groupID)
+	stateLock.Lock()
+	defer stateLock.Unlock()
+	privKey := h.Peerstore().PrivKey(h.ID())
+	if privKey == nil {
+		return fmt.Errorf("group signing key unavailable")
+	}
 	groupsMutex.Lock()
 	session, exists := activeGroups[groupID]
 	groupsMutex.Unlock()
 
-	if !exists {
+	if !exists || session == nil || session.Topic == nil {
 		return fmt.Errorf("not in group %s. Use /group-join or /group-create first", groupID)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	meta, errLoad := corestore.LoadGroupMetadata(groupID)
@@ -571,6 +717,7 @@ func SendGroupMessage(ctx context.Context, h host.Host, groupID string, message 
 		Str("type", meta.GroupType).
 		Msg("Sending group message")
 	var payload string
+	var nextLocalKey []byte
 	if meta.GroupType == "SECURE" {
 		localKey, err := corestore.GetGroupLocalKey(groupID)
 		if err != nil {
@@ -586,27 +733,37 @@ func SendGroupMessage(ctx context.Context, h host.Host, groupID string, message 
 		// Rotate local key for our next outgoing message
 		hKDF := hmac.New(sha256.New, localKey)
 		hKDF.Write([]byte("GROUP_RATCHET"))
-		nextLocalKey := hKDF.Sum(nil)
-		corestore.SaveGroupLocalKey(groupID, nextLocalKey)
+		nextLocalKey = hKDF.Sum(nil)
 	} else {
 		payload = message
 	}
 
 	// Sign payload + SenderID
-	privKey := h.Peerstore().PrivKey(h.ID())
-	dataToSign := []byte(payload + h.ID().String())
-	sigBytes, _ := privKey.Sign(dataToSign)
+	dataToSign := GroupMessageSigningData(groupID, payload, h.ID().String())
+	sigBytes, err := privKey.Sign(dataToSign)
+	if err != nil {
+		return err
+	}
 	sigB64 := base64.StdEncoding.EncodeToString(sigBytes)
 
 	gMsg := GroupMessage{
+		GroupID:   groupID,
 		SenderID:  h.ID().String(),
 		Payload:   payload,
 		Signature: sigB64,
 	}
-	msgBytes, _ := json.Marshal(gMsg)
+	msgBytes, err := json.Marshal(gMsg)
+	if err != nil {
+		return err
+	}
+	if nextLocalKey != nil {
+		if err := corestore.SaveGroupLocalKey(groupID, nextLocalKey); err != nil {
+			return err
+		}
+	}
 
 	// Publish to GossipSub
-	err := session.Topic.Publish(ctx, msgBytes)
+	err = session.Topic.Publish(ctx, msgBytes)
 	if err != nil {
 		return err
 	}
@@ -645,7 +802,7 @@ func SendGroupMessage(ctx context.Context, h host.Host, groupID string, message 
 				if meshPeerMap[t] {
 					logger.Info().
 						Str("peer", FormatPeerID(memberIDStr)).
-						Str("group", groupID[:8]).
+						Str("group", FormatPeerID(groupID)).
 						Msg("[Group Fan-out] Skipping GRPM: peer is active in GossipSub mesh")
 					return
 				}
@@ -660,7 +817,7 @@ func SendGroupMessage(ctx context.Context, h host.Host, groupID string, message 
 					logger.Warn().
 						Err(errSend).
 						Str("peer", FormatPeerID(memberIDStr)).
-						Str("group", groupID[:8]).
+						Str("group", FormatPeerID(groupID)).
 						Msg("[Group Fan-out] GRPM send failed (no session?), retrying in 3s")
 					go func() {
 						time.Sleep(3 * time.Second)
@@ -668,10 +825,10 @@ func SendGroupMessage(ctx context.Context, h host.Host, groupID string, message 
 						defer retryCancel()
 						if _, errRetry := SendMessage(retryCtx, h, privKey, t, grpmPayload); errRetry != nil {
 							logger.Warn().Err(errRetry).Str("peer", FormatPeerID(memberIDStr)).
-								Str("group", groupID[:8]).Msg("[Group Fan-out] GRPM retry failed")
+								Str("group", FormatPeerID(groupID)).Msg("[Group Fan-out] GRPM retry failed")
 						} else {
 							logger.Info().Str("peer", FormatPeerID(memberIDStr)).
-								Str("group", groupID[:8]).Msg("[Group Fan-out] GRPM retry succeeded")
+								Str("group", FormatPeerID(groupID)).Msg("[Group Fan-out] GRPM retry succeeded")
 						}
 					}()
 				}
@@ -685,108 +842,19 @@ func SendGroupMessage(ctx context.Context, h host.Host, groupID string, message 
 // ProcessGroupMessage decodes and displays offline group messages
 func ProcessGroupMessage(groupID string, msgBytes []byte, msgHash string) bool {
 	var gMsg GroupMessage
-	err := json.Unmarshal(msgBytes, &gMsg)
-	if err != nil {
-		return true
-	}
-
-	// Skip duplicate processing
-	if checkAndMarkProcessed(gMsg.Signature) {
-		return true
-	}
-
-	meta, errLoad := corestore.LoadGroupMetadata(groupID)
-	if errLoad != nil {
+	if len(msgBytes) > MaxMessageSize || decodeSingleJSON(msgBytes, &gMsg) != nil {
 		return false
 	}
-
-	var plaintext string
-	if meta.GroupType == "SECURE" {
-		_, err := corestore.GetGroupSenderKey(groupID, gMsg.SenderID)
-		if err != nil {
-			logger.Warn().Msgf("[Group %s] Received offline message from %s but no key found yet", meta.GroupAlias, FormatPeerID(gMsg.SenderID))
-
-			// Buffer offline message too — key may arrive soon via GREQ/GKEY
-			groupsMutex.Lock()
-			session := activeGroups[groupID]
-			groupsMutex.Unlock()
-
-			bufferPendingMessage(groupID, gMsg.SenderID, pendingGroupMsg{
-				receivedAt: time.Now(),
-				gMsg:       gMsg,
-				ctx:        context.Background(),
-				session:    session,
-				groupID:    groupID,
-			})
-			go sendGroupKeyRequest(context.Background(), session.Host, groupID)
+	groupsMutex.Lock()
+	session := activeGroups[groupID]
+	groupsMutex.Unlock()
+	if strings.HasPrefix(gMsg.Payload, "GCMD:") {
+		if session == nil || verifyGroupMessage(session.Host, groupID, gMsg, false) != nil {
 			return false
 		}
+		return processGroupControlMessage(context.Background(), session.Host, groupID, gMsg)
 	}
-
-	var errDec error
-	plaintext, errDec = decryptGroupMsg(meta, gMsg)
-	if errDec != nil {
-		logger.Error().Msgf("[Group %s] Failed to decrypt offline message from %s: %s", meta.GroupAlias, FormatPeerID(gMsg.SenderID), errDec.Error())
-
-		if meta.GroupType == "SECURE" {
-			groupsMutex.Lock()
-			session := activeGroups[groupID]
-			groupsMutex.Unlock()
-
-			bufferPendingMessage(groupID, gMsg.SenderID, pendingGroupMsg{
-				receivedAt: time.Now(),
-				gMsg:       gMsg,
-				ctx:        context.Background(),
-				session:    session,
-				groupID:    groupID,
-			})
-			go sendGroupKeyRequest(context.Background(), session.Host, groupID)
-		}
-		return false
-	}
-
-	// Verify signature
-	if gMsg.Signature != "" {
-		sID, _ := peer.Decode(gMsg.SenderID)
-		pubKey, err := sID.ExtractPublicKey()
-		if err == nil {
-			dataToVerify := []byte(gMsg.Payload + gMsg.SenderID)
-			sigBytes, _ := base64.StdEncoding.DecodeString(gMsg.Signature)
-			valid, _ := pubKey.Verify(dataToVerify, sigBytes)
-			if !valid {
-				logger.Warn().Msgf("[Group Warning] REJECTED: Invalid signature on offline message from %s", FormatPeerID(gMsg.SenderID))
-				return true
-			}
-		}
-	}
-
-	ts := time.Now().Format("02/01 15:04:05")
-
-	msgID := ""
-	if gMsg.Signature != "" {
-		msgID = fmt.Sprintf("gr-%x", sha256.Sum256([]byte(gMsg.Signature)))[:8]
-	} else {
-		msgID = fmt.Sprintf("gr-%x", sha256.Sum256([]byte(gMsg.Payload+gMsg.SenderID+ts)))[:8]
-	}
-
-	// Save to local SQLite messages database (for deduplication cache recovery)
-	if msgHash != "" {
-		_ = corestore.SaveMessage(gMsg.SenderID, groupID, plaintext, msgID, msgHash, "group", "unread", 0)
-	}
-
-	logger.Displayf("\033[92m[%s] [Group %s] %s (Offline): %s\033[0m\n", ts, meta.GroupAlias, FormatSender(gMsg.SenderID), plaintext)
-	TrackMsgRecv() // Track incoming message
-	if MessageCallback != nil {
-		MessageCallback(MessageEvent{
-			Type:      "group",
-			MsgID:     msgID,
-			Timestamp: ts,
-			Sender:    gMsg.SenderID,
-			GroupID:   groupID,
-			Content:   plaintext,
-		})
-	}
-	return true
+	return dispatchGroupMessage(context.Background(), session, groupID, gMsg, msgHash)
 }
 
 // RestoreGroups restores all active group memberships from database on startup
@@ -808,231 +876,404 @@ func RestoreGroups(ctx context.Context, h host.Host, priv crypto.PrivKey) error 
 		}
 	}
 
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	var restoreErr error
 	for _, gid := range groupIDs {
 		meta, err := corestore.LoadGroupMetadata(gid)
-		if err == nil {
-			membersV2, err := corestore.GetGroupMembersV2(gid)
-			if err == nil {
-				var members []string
-				for _, m := range membersV2 {
-					members = append(members, m.PeerID)
-				}
-				err = JoinGroupProper(ctx, h, priv, meta.GroupID, meta.GroupAlias, meta.CreatorID, meta.GroupType, meta.Signature, meta.CreatedAt, members)
-				if err != nil {
-					logger.Error().Err(err).Str("groupID", gid).Msg("Failed to auto-restore group")
-				} else {
-					logger.Info().Str("groupID", gid).Msg("Auto-restored group membership on startup")
-				}
+		if err != nil {
+			err = fmt.Errorf("restore group %s metadata: %w", gid, err)
+			logger.Error().Err(err).Str("groupID", gid).Msg("Failed to auto-restore group")
+			if restoreErr == nil {
+				restoreErr = err
 			}
+			continue
+		}
+		membersV2, err := corestore.GetGroupMembersV2(gid)
+		if err != nil {
+			err = fmt.Errorf("restore group %s membership: %w", gid, err)
+			logger.Error().Err(err).Str("groupID", gid).Msg("Failed to auto-restore group")
+			if restoreErr == nil {
+				restoreErr = err
+			}
+			continue
+		}
+		var members []string
+		for _, m := range membersV2 {
+			members = append(members, m.PeerID)
+		}
+		err = joinGroupProper(ctx, h, priv, meta.GroupID, meta.GroupAlias, meta.CreatorID, meta.GroupType, meta.Signature, meta.CreatedAt, members, false)
+		if err != nil {
+			err = fmt.Errorf("restore group %s membership: %w", gid, err)
+			logger.Error().Err(err).Str("groupID", gid).Msg("Failed to auto-restore group")
+			if restoreErr == nil {
+				restoreErr = err
+			}
+		} else {
+			logger.Info().Str("groupID", gid).Msg("Auto-restored group membership on startup")
 		}
 	}
-	return nil
+	// Outbox rows can outlive local membership (EXIT/DISBAND). Resume their
+	// encrypted deliveries even when the group itself is no longer restorable.
+	pendingGroups, err := corestore.PendingGroupCommandGroups()
+	if err != nil {
+		return err
+	}
+	for _, gid := range pendingGroups {
+		startGroupOutboxWorker(ctx, h, gid)
+		go func(groupID string) {
+			if err := drainGroupCommandOutbox(ctx, h, groupID); err != nil {
+				logger.Debug().Err(err).Str("group", groupID).Msg("Pending group command delivery will retry")
+			}
+		}(gid)
+	}
+	return restoreErr
 }
 
 // ProcessGroupControlMessage validates and executes signed commands for group administration
 func ProcessGroupControlMessage(ctx context.Context, h host.Host, groupID string, gMsg GroupMessage) {
-	sID, err := peer.Decode(gMsg.SenderID)
-	if err != nil {
-		return
-	}
-	pubKey, err := sID.ExtractPublicKey()
-	if err != nil {
-		return
-	}
-
-	// Verify command signature
-	dataToVerify := []byte(gMsg.Payload + gMsg.SenderID)
-	sigBytes, _ := base64.StdEncoding.DecodeString(gMsg.Signature)
-	valid, err := pubKey.Verify(dataToVerify, sigBytes)
-	if !valid || err != nil {
-		logger.Error().Msg("Group control message has INVALID signature")
-		return
-	}
-
-	parts := strings.Split(gMsg.Payload, ":")
-	if len(parts) < 3 {
-		return
-	}
-	action := parts[1]
-	target := parts[2]
-
-	meta, errLoad := corestore.LoadGroupMetadata(groupID)
-	if errLoad != nil {
-		logger.Error().Str("groupID", groupID).Msg("Failed to load group metadata for control command")
-		return
-	}
-
-	switch action {
-	case "JOIN":
-		// Only valid for UNSECURE (open-join) groups
-		if meta.GroupType != "UNSECURE" {
-			logger.Warn().Msg("GCMD:JOIN ignored on a SECURE group")
-			return
-		}
-
-		_ = corestore.AddGroupMemberV2(groupID, target, "MEMBER")
-		logger.Displayf("[Group %s] @%s joined the public group\n", meta.GroupAlias, FormatPeerID(target))
-
-		// Share our group local key with the new member via 1:1 secure channel (Double Ratchet)
-		localKey, err := corestore.GetGroupLocalKey(groupID)
-		if err == nil {
-			go shareKeyWithMember(ctx, h, h.Peerstore().PrivKey(h.ID()), groupID, target, localKey)
-		}
-
-	case "GREQ":
-		// Key request from a new member — share our current local key with them
-		requesterID := target
-		if requesterID == h.ID().String() {
-			return // Don't respond to our own request
-		}
-
-		logger.Info().
-			Str("group", meta.GroupAlias).
-			Str("requester", FormatPeerID(requesterID)).
-			Msg("[GREQ] Received key request, sharing local key")
-
-		localKey, err := corestore.GetGroupLocalKey(groupID)
-		if err == nil {
-			go shareKeyWithMember(ctx, h, h.Peerstore().PrivKey(h.ID()), groupID, requesterID, localKey)
-		}
-
-	case "ADD":
-		// Only valid if sender is Creator
-		if gMsg.SenderID != meta.CreatorID {
-			logger.Warn().Msg("GCMD:ADD rejected: sender is not Creator")
-			return
-		}
-
-		_ = corestore.AddGroupMemberV2(groupID, target, "MEMBER")
-		logger.Displayf("[Group %s] Creator added @%s to the group\n", meta.GroupAlias, FormatPeerID(target))
-
-		// Share our group local key with the new member
-		localKey, err := corestore.GetGroupLocalKey(groupID)
-		if err == nil {
-			go shareKeyWithMember(ctx, h, h.Peerstore().PrivKey(h.ID()), groupID, target, localKey)
-		}
-
-	case "REMOVE":
-		// Only valid if sender is Creator
-		if gMsg.SenderID != meta.CreatorID {
-			logger.Warn().Msg("GCMD:REMOVE rejected: sender is not Creator")
-			return
-		}
-
-		logger.Displayf("[Group %s] Creator removed @%s from the group\n", meta.GroupAlias, FormatPeerID(target))
-
-		if target == h.ID().String() {
-			// We are kicked! Unsubscribe and delete local group
-			groupsMutex.Lock()
-			if session, exists := activeGroups[groupID]; exists {
-				session.Sub.Cancel()
-				session.Topic.Close()
-				delete(activeGroups, groupID)
-			}
-			groupsMutex.Unlock()
-			_ = corestore.DeleteGroupMetadata(groupID)
-			logger.Displayf("[Group] You have been removed from group %s\n", meta.GroupAlias)
-		} else {
-			_ = corestore.RemoveGroupMemberV2(groupID, target)
-
-			// Rotate our local key for Forward Secrecy
-			if meta.GroupType == "SECURE" {
-				localKey := make([]byte, 32)
-				rand.Read(localKey)
-				_ = corestore.SaveGroupLocalKey(groupID, localKey)
-
-				// Share the rotated key only with remaining members
-				members, err := corestore.GetGroupMembersV2(groupID)
-				if err == nil {
-					for _, m := range members {
-						if m.PeerID != h.ID().String() && m.PeerID != target {
-							go shareKeyWithMember(ctx, h, h.Peerstore().PrivKey(h.ID()), groupID, m.PeerID, localKey)
-						}
-					}
-				}
-			}
-		}
-
-	case "EXIT":
-		logger.Displayf("[Group %s] @%s left the group\n", meta.GroupAlias, FormatPeerID(target))
-		_ = corestore.RemoveGroupMemberV2(groupID, target)
-
-		// Rotate local key for Forward Secrecy
-		if meta.GroupType == "SECURE" {
-			localKey := make([]byte, 32)
-			rand.Read(localKey)
-			_ = corestore.SaveGroupLocalKey(groupID, localKey)
-
-			members, err := corestore.GetGroupMembersV2(groupID)
-			if err == nil {
-				for _, m := range members {
-					if m.PeerID != h.ID().String() && m.PeerID != target {
-						go shareKeyWithMember(ctx, h, h.Peerstore().PrivKey(h.ID()), groupID, m.PeerID, localKey)
-					}
-				}
-			}
-		}
-
-	case "DISBAND":
-		// Only valid if sender is Creator
-		if gMsg.SenderID != meta.CreatorID {
-			logger.Warn().Msg("GCMD:DISBAND rejected: sender is not Creator")
-			return
-		}
-
-		logger.Displayf("[Group %s] Group has been disbanded by the Creator\n", meta.GroupAlias)
-
-		groupsMutex.Lock()
-		if session, exists := activeGroups[groupID]; exists {
-			session.Sub.Cancel()
-			session.Topic.Close()
-			delete(activeGroups, groupID)
-		}
-		groupsMutex.Unlock()
-		_ = corestore.DeleteGroupMetadata(groupID)
-	}
+	_ = processGroupControlMessage(ctx, h, groupID, gMsg)
 }
 
-// SendGroupControlMessage broadcasts a group control command (signed by sender) to the GossipSub topic
-func SendGroupControlMessage(ctx context.Context, h host.Host, groupID string, action string, target string) error {
-	groupsMutex.Lock()
-	session, exists := activeGroups[groupID]
-	groupsMutex.Unlock()
+func processGroupControlMessage(ctx context.Context, h host.Host, groupID string, gMsg GroupMessage, localDeliveryPayload ...string) bool {
+	if h == nil || verifyGroupMessage(h, groupID, gMsg, false) != nil {
+		return false
+	}
+	parts := strings.SplitN(gMsg.Payload, ":", 3)
+	if len(parts) != 3 || parts[0] != "GCMD" {
+		return false
+	}
+	action, target := parts[1], parts[2]
+	if action != "DISBAND" {
+		if _, err := peer.Decode(target); err != nil {
+			return false
+		}
+	}
+	// Serialize authorization, durable changes, and post-commit key sharing.
+	lock := getSessionLock("group-state:" + groupID)
+	lock.Lock()
+	defer lock.Unlock()
+	var rotatedKey []byte
+	if (action == "REMOVE" || action == "EXIT") && target != h.ID().String() {
+		rotatedKey = make([]byte, 32)
+		if _, err := rand.Read(rotatedKey); err != nil {
+			return false
+		}
+	}
+	applied, err := corestore.ApplyGroupCommand(groupID, gMsg.CommandID, gMsg.SenderID, action, target, h.ID().String(), gMsg.CommandTimestamp, rotatedKey, localDeliveryPayload...)
+	if err != nil {
+		logger.Warn().Err(err).Str("group", groupID).Str("action", action).Msg("Group command rejected or persistence failed")
+		return false
+	}
+	if !applied {
+		return true
+	} // Durable duplicate: acknowledge without reapplying.
+	emitGroupUpdated(groupID, gMsg.SenderID, action, gMsg.CommandID, gMsg.CommandTimestamp)
+	if action == "DISBAND" || ((action == "REMOVE" || action == "EXIT") && target == h.ID().String()) {
+		closeGroupSession(groupID)
+		return true
+	}
+	priv := h.Peerstore().PrivKey(h.ID())
+	if action == "JOIN" || action == "ADD" || action == "GREQ" {
+		if target != h.ID().String() {
+			go shareKeyWithMember(ctx, h, priv, groupID, target, nil)
+		}
+	}
+	if action == "REMOVE" || action == "EXIT" {
+		members, err := corestore.GetGroupMembersV2(groupID)
+		if err != nil {
+			return false
+		}
+		for _, member := range members {
+			if member.PeerID != h.ID().String() && member.PeerID != target {
+				go shareKeyWithMember(ctx, h, priv, groupID, member.PeerID, nil)
+			}
+		}
+	}
+	return true
+}
 
-	if !exists {
+func emitGroupUpdated(groupID, senderID, action, commandID string, timestamp int64) {
+	if MessageCallback == nil {
+		return
+	}
+	t := time.Now()
+	if timestamp > 0 {
+		t = time.Unix(timestamp/1e9, timestamp%1e9)
+	}
+	MessageCallback(MessageEvent{
+		Type: "group_updated", GroupID: groupID, Sender: senderID, Content: action,
+		MsgID: commandID, Timestamp: t.Local().Format("02/01 15:04:05"), UnixTime: timestamp / 1e6,
+	})
+}
+
+// GroupControlSigningData binds replay protection to the destination and command.
+func GroupControlSigningData(groupID, payload, senderID, commandID string, timestamp int64) []byte {
+	data, _ := json.Marshal(struct {
+		Domain, GroupID, Payload, SenderID, CommandID string
+		Timestamp                                     int64
+	}{
+		"meshsage-group-control-v2", groupID, payload, senderID, commandID, timestamp})
+	return data
+}
+
+var groupCommandClockMu sync.Mutex
+var groupCommandClock = make(map[string]int64)
+
+// NewGroupControlMessage creates one unique, signed command for both publication
+// and local processing. Retry the same value after a failed durable application.
+func NewGroupControlMessage(priv crypto.PrivKey, groupID, senderID, action, target string) (GroupMessage, error) {
+	if priv == nil {
+		return GroupMessage{}, fmt.Errorf("group signing key unavailable")
+	}
+	identity, err := peer.IDFromPrivateKey(priv)
+	if err != nil || identity.String() != senderID {
+		return GroupMessage{}, fmt.Errorf("group signing identity mismatch")
+	}
+	id := make([]byte, 16)
+	if _, err := rand.Read(id); err != nil {
+		return GroupMessage{}, err
+	}
+	latest, err := corestore.LatestGroupCommandTimestamp(groupID, senderID)
+	if err != nil {
+		return GroupMessage{}, err
+	}
+	clockKey := groupID + "\x00" + senderID
+	groupCommandClockMu.Lock()
+	timestamp := time.Now().UnixNano()
+	if latest >= timestamp {
+		timestamp = latest + 1
+	}
+	if groupCommandClock[clockKey] >= timestamp {
+		timestamp = groupCommandClock[clockKey] + 1
+	}
+	groupCommandClock[clockKey] = timestamp
+	groupCommandClockMu.Unlock()
+	msg := GroupMessage{GroupID: groupID, SenderID: senderID, Payload: "GCMD:" + action + ":" + target,
+		CommandID: hex.EncodeToString(id), CommandTimestamp: timestamp}
+	sig, err := priv.Sign(GroupControlSigningData(groupID, msg.Payload, senderID, msg.CommandID, timestamp))
+	if err != nil {
+		return GroupMessage{}, err
+	}
+	msg.Signature = base64.StdEncoding.EncodeToString(sig)
+	return msg, nil
+}
+
+// SendGroupControlMessage applies a signed group command locally and queues
+// encrypted per-member deliveries durably before attempting network delivery.
+func SendGroupControlMessage(ctx context.Context, h host.Host, groupID string, action string, target string) error {
+	if h == nil {
+		return fmt.Errorf("group host unavailable")
+	}
+	// Keep commands created by concurrent callers in their signed timestamp order.
+	sendLock := getSessionLock("group-control-send:" + groupID)
+	sendLock.Lock()
+	defer sendLock.Unlock()
+	groupsMutex.Lock()
+	session := activeGroups[groupID]
+	groupsMutex.Unlock()
+	if session == nil || session.Topic == nil {
 		return fmt.Errorf("group session not active locally")
 	}
-
-	payload := fmt.Sprintf("GCMD:%s:%s", action, target)
-	privKey := h.Peerstore().PrivKey(h.ID())
-	dataToSign := []byte(payload + h.ID().String())
-	sigBytes, err := privKey.Sign(dataToSign)
+	gMsg, err := NewGroupControlMessage(h.Peerstore().PrivKey(h.ID()), groupID, h.ID().String(), action, target)
 	if err != nil {
 		return err
 	}
-	sigB64 := base64.StdEncoding.EncodeToString(sigBytes)
-
-	gMsg := GroupMessage{
-		SenderID:  h.ID().String(),
-		Payload:   payload,
-		Signature: sigB64,
+	if err := verifyGroupMessage(h, groupID, gMsg, false); err != nil {
+		return err
 	}
 	msgBytes, err := json.Marshal(gMsg)
 	if err != nil {
 		return err
 	}
-
-	return session.Topic.Publish(ctx, msgBytes)
+	if !processGroupControlMessage(ctx, h, groupID, gMsg, "GRPM:"+groupID+":"+string(msgBytes)) {
+		return fmt.Errorf("group command local application failed")
+	}
+	// GossipSub remains the low-latency path. Durable E2E outbox delivery below
+	// covers members outside the mesh and retries failures across restarts.
+	if err := session.Topic.Publish(ctx, msgBytes); err != nil {
+		logger.Warn().Err(err).Str("group", groupID).Msg("Group command GossipSub publish failed; durable outbox will retry")
+	}
+	startGroupOutboxWorker(ctx, h, groupID)
+	_ = drainGroupCommandOutbox(ctx, h, groupID)
+	return nil
 }
 
-// ExitGroupLocally closes the GossipSub topic subscription and removes metadata locally
-func ExitGroupLocally(groupID string) {
+func startGroupOutboxWorker(ctx context.Context, h host.Host, groupID string) {
+	if ctx == nil || h == nil || ctx.Err() != nil {
+		return
+	}
+	groupOutboxWorkerMu.Lock()
+	if worker := groupOutboxWorkers[groupID]; worker != nil && worker.ctx.Err() == nil {
+		groupOutboxWorkerMu.Unlock()
+		return
+	}
+	worker := &groupOutboxWorker{ctx: ctx}
+	groupOutboxWorkers[groupID] = worker
+	groupOutboxWorkerMu.Unlock()
+	go func() {
+		defer func() {
+			groupOutboxWorkerMu.Lock()
+			if groupOutboxWorkers[groupID] == worker {
+				delete(groupOutboxWorkers, groupID)
+			}
+			groupOutboxWorkerMu.Unlock()
+		}()
+		ticker := time.NewTicker(groupOutboxRetryInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := drainGroupCommandOutbox(ctx, h, groupID); err != nil {
+					logger.Debug().Err(err).Str("group", groupID).Msg("Group command outbox retry deferred")
+				}
+			}
+		}
+	}()
+}
+
+func drainGroupCommandOutbox(ctx context.Context, h host.Host, groupID string) error {
+	if ctx == nil || h == nil || ctx.Err() != nil {
+		return fmt.Errorf("group outbox context unavailable")
+	}
+	priv := h.Peerstore().PrivKey(h.ID())
+	if priv == nil {
+		return fmt.Errorf("local identity key unavailable")
+	}
+	if corestore.DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	rows, err := corestore.DB.Query(`SELECT DISTINCT recipient_id FROM group_command_outbox WHERE group_id = ? ORDER BY recipient_id`, groupID)
+	if err != nil {
+		return err
+	}
+	var recipients []string
+	for rows.Next() {
+		var recipient string
+		if err := rows.Scan(&recipient); err != nil {
+			rows.Close()
+			return err
+		}
+		recipients = append(recipients, recipient)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	return drainGroupCommandRecipients(recipients, func(recipient string) error {
+		lock := getSessionLock("group-command-outbox:" + groupID + "\x00" + recipient)
+		lock.Lock()
+		defer lock.Unlock()
+		return drainGroupCommandRecipient(ctx, h, groupID, recipient, func(sendCtx context.Context, target peer.ID, payload string) error {
+			_, err := SendMessage(sendCtx, h, priv, target, payload)
+			return err
+		})
+	})
+}
+
+func drainGroupCommandRecipients(recipients []string, drain func(string) error) error {
+	var firstErr error
+	for _, recipient := range recipients {
+		if err := drain(recipient); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// drainGroupCommandRecipient preserves command order for one peer while
+// allowing a failure for that peer to leave other recipients progressing.
+func drainGroupCommandRecipient(ctx context.Context, h host.Host, groupID, recipient string, send func(context.Context, peer.ID, string) error) error {
+	pending, err := corestore.PendingGroupCommandDeliveries(groupID, recipient)
+	if err != nil {
+		return err
+	}
+	target, err := peer.Decode(recipient)
+	if err != nil {
+		return err
+	}
+	for _, delivery := range pending {
+		payload := delivery.Payload
+		if delivery.Kind == "invite" {
+			members, err := corestore.GetGroupMembersV2(groupID)
+			if err != nil {
+				return err
+			}
+			stillMember := false
+			for _, member := range members {
+				if member.PeerID == recipient {
+					stillMember = true
+					break
+				}
+			}
+			if !stillMember {
+				if err := corestore.DeleteGroupCommandDelivery(groupID, recipient, delivery.CommandID, delivery.Kind); err != nil {
+					return err
+				}
+				continue
+			}
+			payload, err = BuildGroupInvitation(h, groupID, recipient)
+			if err != nil {
+				return err
+			}
+		}
+		if err := send(ctx, target, payload); err != nil {
+			return err
+		}
+		if err := corestore.DeleteGroupCommandDelivery(groupID, recipient, delivery.CommandID, delivery.Kind); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func closeGroupSession(groupID string) {
 	groupsMutex.Lock()
 	defer groupsMutex.Unlock()
-	if session, exists := activeGroups[groupID]; exists {
-		session.Sub.Cancel()
-		session.Topic.Close()
+	if session := activeGroups[groupID]; session != nil {
+		if session.Sub != nil {
+			session.Sub.Cancel()
+		}
+		if session.Topic != nil {
+			_ = session.Topic.Close()
+		}
 		delete(activeGroups, groupID)
 	}
-	_ = corestore.DeleteGroupMetadata(groupID)
+}
+
+// CloseAllGroupSessions releases process-local GossipSub state when an
+// embedded node is stopped. Durable membership and keys remain available for
+// RestoreGroups on the next start.
+func CloseAllGroupSessions() {
+	groupsMutex.Lock()
+	groupIDs := make([]string, 0, len(activeGroups))
+	for groupID := range activeGroups {
+		groupIDs = append(groupIDs, groupID)
+	}
+	groupsMutex.Unlock()
+
+	for _, groupID := range groupIDs {
+		stateLock := getSessionLock("group-state:" + groupID)
+		stateLock.Lock()
+		closeGroupSession(groupID)
+		stateLock.Unlock()
+	}
+}
+
+// ExitGroupLocally removes durable state before closing its subscription.
+func ExitGroupLocally(groupID string) error {
+	stateLock := getSessionLock("group-state:" + groupID)
+	stateLock.Lock()
+	defer stateLock.Unlock()
+	if err := corestore.DeleteGroupMetadata(groupID); err != nil {
+		return err
+	}
+	closeGroupSession(groupID)
+	emitGroupUpdated(groupID, "", "EXIT", "", time.Now().UnixNano())
+	return nil
 }

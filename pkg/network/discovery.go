@@ -58,13 +58,11 @@ func SetupDiscovery(ctx context.Context, h host.Host) error {
 
 	// 2. Setup DHT Rendezvous Discovery in the background
 	go func() {
-		// Wait for DHT bootstrapping to start, with cancellation check
-		select {
-		case <-time.After(5 * time.Second):
-		case <-ctx.Done():
+		if !waitForDiscovery(ctx, 5*time.Second) {
 			return
 		}
 
+		failures := 0
 		for {
 			select {
 			case <-ctx.Done():
@@ -72,62 +70,103 @@ func SetupDiscovery(ctx context.Context, h host.Host) error {
 			default:
 			}
 
-			// Don't advertise/discover if the network node is stopping
+			// Don't advertise/discover if the network node is stopping.
 			if h.Network().Peers() == nil {
 				return
 			}
 
-			if GlobalDHT != nil {
-				routingDisc := routing.NewRoutingDiscovery(GlobalDHT)
-
-				// A. Advertise our presence on the DHT
-				logger.Debug().Msg("DHT Discovery: Advertising our presence to the swarm...")
-				routingDisc.Advertise(ctx, DiscoveryServiceTag, discovery.TTL(10*time.Minute))
-
-				// B. Find other peers advertising on the DHT
-				peerChan, err := routingDisc.FindPeers(ctx, DiscoveryServiceTag, discovery.Limit(15))
-				if err == nil {
-					for pinfo := range peerChan {
-						if pinfo.ID == h.ID() {
-							continue
-						}
-
-						// Connect if not already connected
-						if h.Network().Connectedness(pinfo.ID) != network.Connected {
-							// Khusus Dedicated Relay: Hanya lakukan dial keluar ke peer yang memiliki alamat IP publik valid (Relay/Hybrid).
-							// Mencegah pemborosan resource saat dial keluar ke client-only nodes di belakang NAT.
-							if IsDedicated && !HasPublicAddr(pinfo.Addrs) {
-								logger.Debug().Str("peerID", pinfo.ID.String()).Msg("DHT Discovery: Skipping dialing client-only peer (no public addresses)")
-								continue
-							}
-
-							logger.Info().Str("peerID", pinfo.ID.String()).Msg("DHT Discovery: Attempting connection to discovered peer")
-
-							// Run dial in a separate goroutine so it doesn't block the channel reader
-							go func(pi peer.AddrInfo) {
-								dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-								defer cancel()
-
-								errDial := h.Connect(dialCtx, pi)
-								if errDial == nil {
-									logger.Info().Str("peerID", pi.ID.String()).Msg("DHT Discovery: Successfully connected")
-								} else {
-									logger.Debug().Err(errDial).Str("peerID", pi.ID.String()).Msg("DHT Discovery: Connection failed")
-								}
-							}(pinfo)
-						}
-					}
+			// Forced clients with a healthy set of infrastructure connections have
+			// no need for global rendezvous. DHT remains available for targeted lookups.
+			attemptRan, attemptOK := runBroadRendezvousIfNeeded(ForceClientOnly, connectedInfrastructurePeers(h), func() bool {
+				return runDHTRendezvous(ctx, h)
+			})
+			if !attemptRan {
+				logger.Debug().Msg("DHT Discovery: Skipping broad rendezvous; forced client-only node has sufficient infrastructure peers")
+				failures = 0
+				if !waitForDiscovery(ctx, discoveryPollInterval) {
+					return
 				}
+				continue
 			}
 
-			// Poll peer discovery every 2 minutes, with cancellation check
-			select {
-			case <-time.After(2 * time.Minute):
-			case <-ctx.Done():
+			if attemptOK {
+				failures = 0
+			} else {
+				failures++
+			}
+			if !waitForDiscovery(ctx, jitterDiscoveryDelay(discoveryBackoff(failures))) {
 				return
 			}
 		}
 	}()
 
 	return nil
+}
+
+func runDHTRendezvous(ctx context.Context, h host.Host) bool {
+	if GlobalDHT == nil {
+		logger.Debug().Msg("DHT Discovery: DHT unavailable; retaining fallback discovery retry")
+		return false
+	}
+
+	routingDisc := routing.NewRoutingDiscovery(GlobalDHT)
+	attemptCtx, cancelAttempt := context.WithTimeout(ctx, discoveryAttemptTimeout)
+	defer cancelAttempt()
+
+	logger.Debug().Msg("DHT Discovery: Advertising our presence to the swarm...")
+	_, advertiseErr := routingDisc.Advertise(attemptCtx, DiscoveryServiceTag, discovery.TTL(10*time.Minute))
+	peerChan, findErr := routingDisc.FindPeers(attemptCtx, DiscoveryServiceTag, discovery.Limit(15))
+	if findErr != nil {
+		return false
+	}
+
+	for {
+		var pinfo peer.AddrInfo
+		var open bool
+		select {
+		case <-attemptCtx.Done():
+			open = false
+		case pinfo, open = <-peerChan:
+		}
+		if !open {
+			break
+		}
+		if pinfo.ID == h.ID() || h.Network().Connectedness(pinfo.ID) == network.Connected {
+			continue
+		}
+		if IsDedicated && !HasPublicAddr(pinfo.Addrs) {
+			logger.Debug().Str("peerID", pinfo.ID.String()).Msg("DHT Discovery: Skipping dialing client-only peer (no public addresses)")
+			continue
+		}
+
+		logger.Info().Str("peerID", pinfo.ID.String()).Msg("DHT Discovery: Attempting connection to discovered peer")
+		go func(pi peer.AddrInfo) {
+			dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+
+			if errDial := h.Connect(dialCtx, pi); errDial == nil {
+				logger.Info().Str("peerID", pi.ID.String()).Msg("DHT Discovery: Successfully connected")
+			} else {
+				logger.Debug().Err(errDial).Str("peerID", pi.ID.String()).Msg("DHT Discovery: Connection failed")
+			}
+		}(pinfo)
+	}
+	return advertiseErr == nil && attemptCtx.Err() == nil
+}
+
+func connectedInfrastructurePeers(h host.Host) int {
+	if h == nil {
+		return 0
+	}
+	count := 0
+	for _, p := range h.Network().Peers() {
+		protocols, _ := h.Peerstore().GetProtocols(p)
+		for _, proto := range protocols {
+			if proto == "/p2p-core/infra/1.1.0" || proto == "/p2p-core/infra/dedicated/1.1.0" {
+				count++
+				break
+			}
+		}
+	}
+	return count
 }

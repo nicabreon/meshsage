@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"flag"
+	"fmt"
 	"io"
 	"strings"
 )
@@ -74,7 +75,7 @@ func DecryptColumn(data string) (string, error) {
 	ciphertextB64 := data[4:]
 	ciphertext, err := base64.StdEncoding.DecodeString(ciphertextB64)
 	if err != nil {
-		return data, nil // fallback as-is
+		return "", fmt.Errorf("invalid encrypted column encoding: %w", err)
 	}
 	key := getEncryptionKey()
 	block, err := aes.NewCipher(key)
@@ -86,13 +87,13 @@ func DecryptColumn(data string) (string, error) {
 		return "", err
 	}
 	nonceSize := gcm.NonceSize()
-	if len(ciphertext) < nonceSize {
-		return data, nil // fallback as-is
+	if len(ciphertext) < nonceSize+gcm.Overhead() {
+		return "", fmt.Errorf("encrypted column is too short")
 	}
 	nonce, actualCiphertext := ciphertext[:nonceSize], ciphertext[nonceSize:]
 	plaintext, err := gcm.Open(nil, nonce, actualCiphertext, nil)
 	if err != nil {
-		return data, nil // fallback as-is
+		return "", fmt.Errorf("encrypted column authentication failed: %w", err)
 	}
 	return string(plaintext), nil
 }

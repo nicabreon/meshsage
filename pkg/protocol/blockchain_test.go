@@ -156,18 +156,14 @@ func TestBlockValidationAndReplay(t *testing.T) {
 
 	// 1. Build Block 0
 	header := BlockHeader{
-		Height:          0,
-		PrevBlockHash:   "",
-		Timestamp:       time.Now().UnixMilli(),
-		ValidatorPeerID: h.ID().String(),
+		Height:           0,
+		PrevBlockHash:    "",
+		Timestamp:        time.Now().UnixMilli(),
+		ValidatorPeerID:  h.ID().String(),
+		TransactionsHash: CalculateTransactionsHash([]Transaction{tx}),
 	}
 
-	headerData := []byte(fmt.Sprintf("%d:%s:%d:%s",
-		header.Height,
-		header.PrevBlockHash,
-		header.Timestamp,
-		header.ValidatorPeerID,
-	))
+	headerData := blockHeaderSigningData(&header)
 	valSigBytes, err := privKey.Sign(headerData)
 	assert.NoError(t, err)
 	header.ValidatorSignature = base64.StdEncoding.EncodeToString(valSigBytes)
@@ -272,18 +268,14 @@ func TestHeaderVerificationAndFraudAuditing(t *testing.T) {
 
 	// 1. Build Header 0
 	header := BlockHeader{
-		Height:          0,
-		PrevBlockHash:   "",
-		Timestamp:       time.Now().UnixMilli(),
-		ValidatorPeerID: h.ID().String(),
+		Height:           0,
+		PrevBlockHash:    "",
+		Timestamp:        time.Now().UnixMilli(),
+		ValidatorPeerID:  h.ID().String(),
+		TransactionsHash: CalculateTransactionsHash(nil),
 	}
 
-	headerData := []byte(fmt.Sprintf("%d:%s:%d:%s",
-		header.Height,
-		header.PrevBlockHash,
-		header.Timestamp,
-		header.ValidatorPeerID,
-	))
+	headerData := blockHeaderSigningData(&header)
 	valSigBytes, _ := privKey.Sign(headerData)
 	header.ValidatorSignature = base64.StdEncoding.EncodeToString(valSigBytes)
 
@@ -293,18 +285,14 @@ func TestHeaderVerificationAndFraudAuditing(t *testing.T) {
 
 	// 2. Build Conflicting Header 0 (Double-signing fraud)
 	conflictingHeader := BlockHeader{
-		Height:          0,
-		PrevBlockHash:   "",
-		Timestamp:       time.Now().UnixMilli() + 500, // different timestamp -> different hash
-		ValidatorPeerID: h.ID().String(),
+		Height:           0,
+		PrevBlockHash:    "",
+		Timestamp:        time.Now().UnixMilli() + 500, // different timestamp -> different hash
+		ValidatorPeerID:  h.ID().String(),
+		TransactionsHash: CalculateTransactionsHash(nil),
 	}
 
-	conflictingHeaderData := []byte(fmt.Sprintf("%d:%s:%d:%s",
-		conflictingHeader.Height,
-		conflictingHeader.PrevBlockHash,
-		conflictingHeader.Timestamp,
-		conflictingHeader.ValidatorPeerID,
-	))
+	conflictingHeaderData := blockHeaderSigningData(&conflictingHeader)
 	conflictingSigBytes, _ := privKey.Sign(conflictingHeaderData)
 	conflictingHeader.ValidatorSignature = base64.StdEncoding.EncodeToString(conflictingSigBytes)
 

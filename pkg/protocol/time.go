@@ -161,7 +161,7 @@ func SyncTimeWithRelays(ctx context.Context, h host.Host, seedIDs []peer.ID) {
 			dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			defer cancel()
 
-			s, err := h.NewStream(dialCtx, peerID, TimeProtocolID)
+			s, err := openMeshsageStream(dialCtx, h, peerID, TimeProtocolID)
 			if err != nil {
 				return
 			}

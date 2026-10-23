@@ -30,18 +30,22 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+.DS_Store
 
 # Compiled project binaries (use GitHub Releases for distribution)
 meshsage
 meshsage.apk
-node
+/node
 p2p-node
 p2p-node-relay
-libmeshsage
+/libmeshsage
+/cmd/libmeshsage/libmeshsage
 
 # Local runtime data
 .data/
 test_run/
+*.key
+*.key.b64
 *.db
 *.db-shm
 *.db-wal

@@ -2,6 +2,7 @@ package storage
 
 import (
 	"crypto/rand"
+	"encoding/base64"
 	"testing"
 )
 
@@ -75,4 +76,28 @@ func TestEncryptDecryptColumn(t *testing.T) {
 
 	// Reset key back to nil for other tests
 	DBEncryptionKey = nil
+}
+
+func TestDecryptColumnRejectsMalformedCiphertext(t *testing.T) {
+	previousKey := DBEncryptionKey
+	SetDBEncryptionKey([]byte("correct-column-key"))
+	t.Cleanup(func() { DBEncryptionKey = previousKey })
+	valid, err := EncryptColumn("secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(valid[4:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded[len(decoded)-1] ^= 1
+	for _, corrupt := range []string{"enc:", "enc:not-base64!", "enc:" + base64.StdEncoding.EncodeToString([]byte("short")), "enc:" + base64.StdEncoding.EncodeToString(decoded)} {
+		if plaintext, err := DecryptColumn(corrupt); err == nil || plaintext != "" {
+			t.Errorf("invalid enc: column treated as plaintext")
+		}
+	}
+	SetDBEncryptionKey([]byte("wrong-column-key"))
+	if plaintext, err := DecryptColumn(valid); err == nil || plaintext != "" {
+		t.Fatal("wrong-key ciphertext treated as plaintext")
+	}
 }

@@ -4,9 +4,15 @@ import (
 	"bytes"
 	"encoding/base64"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
+
+// MaxSkippedKeys bounds the total work and memory required by one receive.
+// Messages farther ahead must establish a fresh session rather than allocate
+// attacker-selected numbers of out-of-order keys.
+const MaxSkippedKeys = 1000
 
 // SessionState represents the current state of a Double Ratchet session with a peer.
 type SessionState struct {
@@ -34,23 +40,29 @@ type SkippedKey struct {
 // EncryptWithRatchet advances the send chain and returns an encrypted message.
 // In a full implementation, this would also include the current Ratchet Public Key in the header.
 func (s *SessionState) EncryptWithRatchet(plaintext string) (string, error) {
+	if s == nil || s.N == math.MaxUint32 {
+		return "", fmt.Errorf("invalid or exhausted send ratchet")
+	}
+	if err := ValidateX25519PublicKey(s.LocalRatchetPubkey); err != nil {
+		return "", err
+	}
 	msgKey, nextChainKey, err := RatchetStep(s.SendChainKey)
 	if err != nil {
 		return "", err
 	}
 
-	s.SendChainKey = nextChainKey
 	headerN := s.N
 	headerPN := s.PN
-	s.N++
-	if s.OutboundMessagesSinceRatchet < 5 {
-		s.OutboundMessagesSinceRatchet++
-	}
 
 	// Encrypt using the derived message key
 	ciphertext, err := EncryptMessage(msgKey, plaintext)
 	if err != nil {
 		return "", err
+	}
+	s.SendChainKey = nextChainKey
+	s.N++
+	if s.OutboundMessagesSinceRatchet < 5 {
+		s.OutboundMessagesSinceRatchet++
 	}
 
 	// Header: RatchetPub|PN|N
@@ -61,81 +73,137 @@ func (s *SessionState) EncryptWithRatchet(plaintext string) (string, error) {
 // DecryptWithRatchet advances the receive chain and returns the decrypted plaintext.
 // It returns (plaintext, skippedKeys, error). skippedKeys is a slice of skipped keys containing their ratchet pub keys.
 func (s *SessionState) DecryptWithRatchet(payload string) (string, []SkippedKey, error) {
+	if s == nil {
+		return "", nil, fmt.Errorf("nil receive ratchet")
+	}
 	parts := strings.SplitN(payload, "|", 4)
 	if len(parts) != 4 {
 		return "", nil, fmt.Errorf("invalid ratchet message format (expected 4 parts)")
 	}
 
-	remoteRatchetPub, _ := base64.StdEncoding.DecodeString(parts[0])
-	pn, _ := strconv.ParseUint(parts[1], 10, 32)
-	n, _ := strconv.ParseUint(parts[2], 10, 32)
+	if len(parts[0]) != base64.StdEncoding.EncodedLen(32) {
+		return "", nil, fmt.Errorf("invalid ratchet public key length")
+	}
+	remoteRatchetPub, err := base64.StdEncoding.Strict().DecodeString(parts[0])
+	if err != nil {
+		return "", nil, fmt.Errorf("invalid ratchet public key encoding: %w", err)
+	}
+	if err := ValidateX25519PublicKey(remoteRatchetPub); err != nil {
+		return "", nil, err
+	}
+	pn, err := strconv.ParseUint(parts[1], 10, 32)
+	if err != nil || strconv.FormatUint(pn, 10) != parts[1] {
+		return "", nil, fmt.Errorf("invalid previous ratchet counter")
+	}
+	n, err := strconv.ParseUint(parts[2], 10, 32)
+	if err != nil || strconv.FormatUint(n, 10) != parts[2] || n == math.MaxUint32 {
+		return "", nil, fmt.Errorf("invalid or exhausted ratchet counter")
+	}
 	ciphertext := parts[3]
 
-	var skippedKeys []SkippedKey
+	newRatchet := !bytes.Equal(remoteRatchetPub, s.RemoteRatchetPubkey)
+	var gap uint64
+	if newRatchet {
+		if pn < uint64(s.M) {
+			return "", nil, fmt.Errorf("previous ratchet counter predates receive state")
+		}
+		gap = pn - uint64(s.M) + n
+	} else {
+		if n < uint64(s.M) {
+			return "", nil, fmt.Errorf("message counter already received")
+		}
+		gap = n - uint64(s.M)
+	}
+	if gap > MaxSkippedKeys {
+		return "", nil, fmt.Errorf("ratchet skip limit exceeded")
+	}
 
-	// 1. Handle DH Ratchet
-	if !bytes.Equal(remoteRatchetPub, s.RemoteRatchetPubkey) {
-		// 1.1 Skip remaining keys in current receive chain
-		for s.M < uint32(pn) {
-			msgKey, nextChainKey, _ := RatchetStep(s.RecvChainKey)
+	// All derivations use a candidate state. Authentication and decompression
+	// must succeed before any receive/send chain or counter is committed.
+	next := *s
+	var skippedKeys []SkippedKey
+	if gap > 0 {
+		skippedKeys = make([]SkippedKey, 0, int(gap))
+	}
+	skipUntil := func(until uint32) error {
+		for next.M < until {
+			msgKey, nextChainKey, err := RatchetStep(next.RecvChainKey)
+			if err != nil {
+				return err
+			}
 			skippedKeys = append(skippedKeys, SkippedKey{
-				RatchetPub: s.RemoteRatchetPubkey,
-				Counter:    s.M,
+				RatchetPub: next.RemoteRatchetPubkey,
+				Counter:    next.M,
 				MsgKey:     msgKey,
 			})
-			s.RecvChainKey = nextChainKey
-			s.M++
+			next.RecvChainKey = nextChainKey
+			next.M++
+		}
+		return nil
+	}
+
+	// 1. Handle DH Ratchet
+	if newRatchet {
+		// 1.1 Skip remaining keys in current receive chain
+		if err := skipUntil(uint32(pn)); err != nil {
+			return "", nil, err
 		}
 
 		// 1.2 Advance DH Ratchet
-		s.RemoteRatchetPubkey = remoteRatchetPub
-		s.PN = s.N
-		s.N = 0
-		s.M = 0
+		next.RemoteRatchetPubkey = remoteRatchetPub
+		next.PN = next.N
+		next.N = 0
+		next.M = 0
 
-		sharedSecret, _ := DeriveSharedSecret(s.LocalRatchetPrivkey, s.RemoteRatchetPubkey)
-		res, _ := HKDFExpand(sharedSecret, "p2p-core-dh-ratchet", 64)
-		s.RootKey = res[:32]
-		s.RecvChainKey = res[32:]
+		sharedSecret, err := DeriveSharedSecret(next.LocalRatchetPrivkey, next.RemoteRatchetPubkey)
+		if err != nil {
+			return "", nil, err
+		}
+		res, err := HKDFExpand(sharedSecret, "p2p-core-dh-ratchet", 64)
+		if err != nil {
+			return "", nil, err
+		}
+		next.RootKey = res[:32]
+		next.RecvChainKey = res[32:]
 
-		newPriv, newPub, _ := GenerateEphemeralKeypair()
-		s.LocalRatchetPrivkey = newPriv
-		s.LocalRatchetPubkey = newPub
+		newPriv, newPub, err := GenerateEphemeralKeypair()
+		if err != nil {
+			return "", nil, err
+		}
+		next.LocalRatchetPrivkey = newPriv
+		next.LocalRatchetPubkey = newPub
 
 		// Send DH step
-		sharedSecretSend, err := DeriveSharedSecret(s.LocalRatchetPrivkey, s.RemoteRatchetPubkey)
-		if err == nil {
-			resSend, err := HKDFExpand(sharedSecretSend, "p2p-core-dh-ratchet", 64)
-			if err == nil {
-				s.RootKey = resSend[:32]
-				s.SendChainKey = resSend[32:]
-			}
+		sharedSecretSend, err := DeriveSharedSecret(next.LocalRatchetPrivkey, next.RemoteRatchetPubkey)
+		if err != nil {
+			return "", nil, err
 		}
+		resSend, err := HKDFExpand(sharedSecretSend, "p2p-core-dh-ratchet", 64)
+		if err != nil {
+			return "", nil, err
+		}
+		next.RootKey = resSend[:32]
+		next.SendChainKey = resSend[32:]
 	}
 
 	// 2. Skip keys in current symmetric ratchet if n > s.M
-	for s.M < uint32(n) {
-		msgKey, nextChainKey, _ := RatchetStep(s.RecvChainKey)
-		skippedKeys = append(skippedKeys, SkippedKey{
-			RatchetPub: s.RemoteRatchetPubkey,
-			Counter:    s.M,
-			MsgKey:     msgKey,
-		})
-		s.RecvChainKey = nextChainKey
-		s.M++
+	if err := skipUntil(uint32(n)); err != nil {
+		return "", nil, err
 	}
 
 	// 3. Current message key
-	msgKey, nextChainKey, err := RatchetStep(s.RecvChainKey)
+	msgKey, nextChainKey, err := RatchetStep(next.RecvChainKey)
 	if err != nil {
 		return "", nil, err
 	}
-	s.RecvChainKey = nextChainKey
-	s.M++
+	next.RecvChainKey = nextChainKey
+	next.M++
 
 	plaintext, err := DecryptMessage(msgKey, ciphertext)
-	if err == nil {
-		s.OutboundMessagesSinceRatchet = 0
+	if err != nil {
+		return "", nil, err
 	}
-	return plaintext, skippedKeys, err
+	next.OutboundMessagesSinceRatchet = 0
+	*s = next
+	return plaintext, skippedKeys, nil
 }

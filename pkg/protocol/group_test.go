@@ -1,15 +1,20 @@
 package protocol
 
 import (
+	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/libp2p/go-libp2p"
+	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	libcrypto "github.com/libp2p/go-libp2p/core/crypto"
 	corenet "github.com/nicabreon/meshsage/pkg/network"
 	corestore "github.com/nicabreon/meshsage/pkg/storage"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestCryptographicGroupCreation(t *testing.T) {
@@ -132,6 +137,103 @@ func TestCreatorOnlyControlVerification(t *testing.T) {
 	// If command is sent by creator:
 	assert.Equal(t, creator, h1.ID().String())
 	assert.NotEqual(t, creator, h2.ID().String())
+}
+
+func TestRestoreGroupsAfterNodeRestartAllowsImmediateSend(t *testing.T) {
+	CloseAllGroupSessions()
+	require.NoError(t, corestore.InitDatabase(":memory:"))
+	t.Cleanup(func() {
+		CloseAllGroupSessions()
+		if corestore.DB != nil {
+			_ = corestore.DB.Close()
+		}
+		corenet.GlobalPubSub = nil
+	})
+
+	priv, _, err := libcrypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	oldCtx, cancelOld := context.WithCancel(context.Background())
+	oldHost, err := libp2p.New(libp2p.Identity(priv), libp2p.NoListenAddrs)
+	require.NoError(t, err)
+	oldCleanup := func() {
+		cancelOld()
+		CloseAllGroupSessions()
+		_ = oldHost.Close()
+	}
+	t.Cleanup(oldCleanup)
+	oldPubSub, err := pubsub.NewGossipSub(oldCtx, oldHost)
+	require.NoError(t, err)
+	corenet.GlobalPubSub = oldPubSub
+
+	groupIDs := []struct {
+		id       string
+		typeName string
+	}{
+		{id: "restart-secure-group", typeName: "SECURE"},
+		{id: "restart-open-group", typeName: "UNSECURE"},
+	}
+	for _, group := range groupIDs {
+		createdAt := time.Now().Unix()
+		alias := "@" + group.id
+		sig, signErr := priv.Sign(GroupMetadataSigningData(group.id, alias, oldHost.ID().String(), group.typeName, createdAt))
+		require.NoError(t, signErr)
+		require.NoError(t, JoinGroupProper(oldCtx, oldHost, priv, group.id, alias, oldHost.ID().String(), group.typeName, base64.StdEncoding.EncodeToString(sig), createdAt, nil))
+	}
+	oldTopics := make(map[string]*pubsub.Topic, len(groupIDs))
+	for _, group := range groupIDs {
+		groupsMutex.Lock()
+		oldTopics[group.id] = activeGroups[group.id].Topic
+		groupsMutex.Unlock()
+	}
+
+	// Reproduce the old lifecycle bug: the old context and host stop, while
+	// persisted membership and keys remain available for the next node start.
+	oldSecureKey, err := corestore.GetGroupLocalKey("restart-secure-group")
+	require.NoError(t, err)
+	cancelOld()
+	err = SendGroupMessage(oldCtx, oldHost, "restart-secure-group", "must not rotate on canceled runtime")
+	require.ErrorIs(t, err, context.Canceled)
+	oldSecureKeyAfterCancel, err := corestore.GetGroupLocalKey("restart-secure-group")
+	require.NoError(t, err)
+	assert.Equal(t, oldSecureKey, oldSecureKeyAfterCancel, "canceled send must preserve the sender ratchet key")
+	CloseAllGroupSessions()
+	for _, group := range groupIDs {
+		groupsMutex.Lock()
+		_, stillActive := activeGroups[group.id]
+		groupsMutex.Unlock()
+		assert.False(t, stillActive, "old group session %s must be removed before restore", group.id)
+	}
+	require.NoError(t, oldHost.Close())
+
+	newCtx, cancelNew := context.WithCancel(context.Background())
+	newHost, err := libp2p.New(libp2p.Identity(priv), libp2p.NoListenAddrs)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		cancelNew()
+		CloseAllGroupSessions()
+		_ = newHost.Close()
+	})
+	newPubSub, err := pubsub.NewGossipSub(newCtx, newHost)
+	require.NoError(t, err)
+	corenet.GlobalPubSub = newPubSub
+	require.Empty(t, newHost.Network().Peers(), "test must send before any peer connects")
+
+	require.NoError(t, RestoreGroups(newCtx, newHost, priv))
+	for _, group := range groupIDs {
+		groupsMutex.Lock()
+		session := activeGroups[group.id]
+		groupsMutex.Unlock()
+		if assert.NotNil(t, session, "group %s should restore before the first peer connects", group.id) {
+			assert.Equal(t, newHost.ID(), session.Host.ID())
+			assert.NotNil(t, session.Topic)
+			assert.NotSame(t, oldTopics[group.id], session.Topic, "restoration must replace the stopped topic")
+		}
+		require.NoError(t, SendGroupMessage(newCtx, newHost, group.id, "sent immediately after restart"), "group %s", group.id)
+	}
+
+	cancelNew()
+	CloseAllGroupSessions()
+	require.NoError(t, newHost.Close())
 }
 
 func dataToVerify(meta corestore.GroupMetadata) []byte {

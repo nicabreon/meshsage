@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,8 +25,8 @@ import (
 
 // SignedMailboxEnvelope represents the signed envelope stored in the Mailbox
 type SignedMailboxEnvelope struct {
-	Payload   string `json:"payload"`   // The original E2EE message envelope
-	Signature string `json:"signature"` // Base64 signature of the payload
+	Payload   string `json:"payload"`     // The original E2EE message envelope
+	Signature string `json:"signature"`   // Base64 signature of the payload
 	PoWNonce  uint64 `json:"w,omitempty"` // PoW Nonce
 	PoWDiff   int    `json:"d,omitempty"` // PoW Difficulty
 }
@@ -61,6 +62,9 @@ func (env *SignedMailboxEnvelope) VerifyPoW() bool {
 
 // WrapEnvelopeWithSignature signs the payload with the host's private key and marshals it into a SignedMailboxEnvelope JSON.
 func WrapEnvelopeWithSignature(privKey crypto.PrivKey, payload string) (string, error) {
+	if privKey == nil || len(payload) > MaxMessageSize {
+		return "", fmt.Errorf("invalid signing key or oversized payload")
+	}
 	sig, err := privKey.Sign([]byte(payload))
 	if err != nil {
 		return "", err
@@ -82,7 +86,13 @@ func WrapEnvelopeWithSignature(privKey crypto.PrivKey, payload string) (string, 
 // VerifySignedEnvelope verifies the envelope signature using the sender's public key and returns the decrypted payload.
 func VerifySignedEnvelope(envelopeStr string, senderPubKey crypto.PubKey) (string, error) {
 	var env SignedMailboxEnvelope
-	if err := json.Unmarshal([]byte(envelopeStr), &env); err != nil {
+	if senderPubKey == nil {
+		return "", fmt.Errorf("missing sender public key")
+	}
+	if len(envelopeStr) > MaxMessageSize {
+		return "", fmt.Errorf("envelope too large")
+	}
+	if err := decodeSingleJSON([]byte(envelopeStr), &env); err != nil {
 		return "", fmt.Errorf("invalid envelope JSON: %w", err)
 	}
 	sigBytes, err := base64.StdEncoding.DecodeString(env.Signature)
@@ -95,7 +105,7 @@ func VerifySignedEnvelope(envelopeStr string, senderPubKey crypto.PubKey) (strin
 	}
 
 	// Verify PoW
-	if env.PoWDiff < 16 {
+	if env.PoWDiff < 16 || env.PoWDiff > 256 {
 		return "", fmt.Errorf("insufficient Proof of Work difficulty (%d < 16)", env.PoWDiff)
 	}
 	if !env.VerifyPoW() {
@@ -106,6 +116,12 @@ func VerifySignedEnvelope(envelopeStr string, senderPubKey crypto.PubKey) (strin
 }
 
 func StoreOfflineMessage(ctx context.Context, h host.Host, targetID peer.ID, senderPubkeyB64, payloadB64 string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if h == nil || targetID == "" {
+		return fmt.Errorf("missing host or recipient")
+	}
 	coord := GetMailboxCoordinate(targetID)
 	msgHash := fmt.Sprintf("%x", sha256.Sum256([]byte(payloadB64+senderPubkeyB64+fmt.Sprintf("%d", time.Now().UnixNano()))))
 
@@ -145,11 +161,12 @@ func StoreOfflineMessage(ctx context.Context, h host.Host, targetID peer.ID, sen
 		}
 	}
 
-	if needRefresh && corenet.GlobalDHT != nil {
+	dhtRouting := corenet.GlobalDHT
+	if needRefresh && dhtRouting != nil {
 		go func(tID peer.ID, cd string) {
-			dhtCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			dhtCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
-			peers, err := corenet.GlobalDHT.GetClosestPeers(dhtCtx, cd)
+			peers, err := dhtRouting.GetClosestPeers(dhtCtx, cd)
 			if err == nil {
 				MailboxPeersCache.Store(tID, CachedMailboxPeers{
 					Peers:      peers,
@@ -230,7 +247,7 @@ func StoreOfflineMessage(ctx context.Context, h host.Host, targetID peer.ID, sen
 				err := func() error {
 					dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 					defer cancel()
-					s, err := h.NewStream(dialCtx, peerID, protocol.ID(MailboxProtocolID))
+					s, err := openMeshsageStream(dialCtx, h, peerID, protocol.ID(MailboxProtocolID))
 					if err != nil {
 						return err
 					}
@@ -246,7 +263,7 @@ func StoreOfflineMessage(ctx context.Context, h host.Host, targetID peer.ID, sen
 
 					_ = s.SetReadDeadline(time.Now().Add(3 * time.Second))
 					respBuf := bufio.NewReader(s)
-					resp, err := respBuf.ReadString('\n')
+					resp, err := readBoundedLine(respBuf, 1024)
 					if err != nil {
 						return err
 					}
@@ -301,6 +318,9 @@ func StoreOfflineMessage(ctx context.Context, h host.Host, targetID peer.ID, sen
 		requiredMin = totalTargeted
 	}
 
+	if totalTargeted == 0 {
+		return fmt.Errorf("no mailbox storage nodes available")
+	}
 	if successCount < requiredMin {
 		return fmt.Errorf("failed to store message on required number of nodes (stored on %d/%d nodes)", successCount, requiredMin)
 	}
@@ -309,39 +329,74 @@ func StoreOfflineMessage(ctx context.Context, h host.Host, targetID peer.ID, sen
 }
 
 func FetchMailboxMessages(ctx context.Context, h host.Host, relayID peer.ID, privKey crypto.PrivKey) {
-	activeFetchesMutex.Lock()
-	if _, exists := activeFetches[relayID]; exists {
-		activeFetchesMutex.Unlock()
+	if ctx == nil || h == nil || relayID == "" {
+		return
+	}
+	owner, acquired := acquireMailboxFetch(ctx, relayID)
+	if !acquired {
 		logger.Debug().Str("peerID", relayID.String()).Msg("Mailbox fetch already in progress, skipping concurrent fetch")
 		return
 	}
-	activeFetches[relayID] = struct{}{}
-	activeFetchesMutex.Unlock()
 
-	defer func() {
-		activeFetchesMutex.Lock()
-		delete(activeFetches, relayID)
-		activeFetchesMutex.Unlock()
-	}()
+	defer releaseMailboxFetch(relayID, owner)
+	for page := 0; page < 100; page++ {
+		if ctx.Err() != nil || !fetchMailboxPage(ctx, h, relayID, privKey) {
+			return
+		}
+	}
+	logger.Warn().Str("peerID", relayID.String()).Msg("Mailbox fetch: stopped after 100 pages; remaining messages will be fetched on the next sync")
+}
 
+func acquireMailboxFetch(ctx context.Context, relayID peer.ID) (uint64, bool) {
+	if ctx == nil || relayID == "" || ctx.Err() != nil {
+		return 0, false
+	}
+	activeFetchesMutex.Lock()
+	defer activeFetchesMutex.Unlock()
+	if existing, exists := activeFetches[relayID]; exists && existing.ctx.Err() == nil {
+		return existing.token, false
+	}
+	activeFetchSequence++
+	owner := activeFetchSequence
+	activeFetches[relayID] = mailboxFetchOwner{token: owner, ctx: ctx}
+	return owner, true
+}
+
+func releaseMailboxFetch(relayID peer.ID, owner uint64) bool {
+	activeFetchesMutex.Lock()
+	defer activeFetchesMutex.Unlock()
+	current, exists := activeFetches[relayID]
+	if !exists || current.token != owner {
+		return false
+	}
+	delete(activeFetches, relayID)
+	return true
+}
+
+func fetchMailboxPage(ctx context.Context, h host.Host, relayID peer.ID, privKey crypto.PrivKey) bool {
 	coord := GetMailboxCoordinate(h.ID())
 	logger.Debug().Str("coord", coord).Str("peerID", relayID.String()).Msg("Starting mailbox fetch")
+	cursor, err := corestore.LoadMailboxFetchCursor(coord, relayID.String())
+	if err != nil {
+		logger.Warn().Err(err).Str("peerID", relayID.String()).Msg("Mailbox fetch: failed to load durable cursor; restarting from the oldest message")
+		cursor = 0
+	}
 
 	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	s, err := h.NewStream(dialCtx, relayID, protocol.ID(MailboxProtocolID))
+	s, err := openMeshsageStream(dialCtx, h, relayID, protocol.ID(MailboxProtocolID))
 	cancel()
 	if err != nil {
 		logger.Debug().Err(err).Str("peerID", relayID.String()).Msg("Mailbox fetch: failed to open stream")
-		return
+		return false
 	}
 	defer s.Close()
 
 	_ = s.SetWriteDeadline(time.Now().Add(2 * time.Second))
-	cmd := fmt.Sprintf("FETCH %s ACK\n", coord)
+	cmd := fmt.Sprintf("FETCH %s ACK AFTER=%d\n", coord, cursor)
 	_, err = s.Write([]byte(cmd))
 	if err != nil {
 		logger.Debug().Err(err).Str("peerID", relayID.String()).Msg("Mailbox fetch: failed to write FETCH request")
-		return
+		return false
 	}
 	AddBytesSent(len(cmd))
 
@@ -354,10 +409,15 @@ func FetchMailboxMessages(ctx context.Context, h host.Host, relayID peer.ID, pri
 	}
 	var fetched []fetchedEnvelope
 	foundCount := 0
+	completed := false
+	var acknowledged []string
+	var pageLastID int64
+	var nextCursor int64
+	pagedResponse := false
 
-	for {
+	for lineCount := 0; lineCount <= 200; lineCount++ {
 		_ = s.SetReadDeadline(time.Now().Add(2 * time.Second))
-		line, err := buf.ReadString('\n')
+		line, err := readBoundedLine(buf, MaxMessageSize+8192)
 		if err == nil {
 			AddBytesRecv(len(line))
 		}
@@ -367,16 +427,25 @@ func FetchMailboxMessages(ctx context.Context, h host.Host, relayID peer.ID, pri
 		}
 		line = strings.TrimSpace(line)
 
-		if line == "DONE" {
+		if line == "DONE" || strings.HasPrefix(line, "DONE ") {
+			fields := strings.Fields(line)
+			if len(fields) == 2 {
+				value, parseErr := strconv.ParseInt(fields[1], 10, 64)
+				if parseErr != nil || value < 0 || value != pageLastID {
+					logger.Warn().Str("peerID", relayID.String()).Str("done", line).Int64("last_message_id", pageLastID).Msg("Mailbox fetch: invalid pagination cursor from relay")
+					break
+				}
+				pagedResponse = true
+				nextCursor = value
+			} else if len(fields) != 1 {
+				logger.Warn().Str("peerID", relayID.String()).Str("done", line).Msg("Mailbox fetch: malformed DONE response")
+				break
+			}
 			logger.Debug().Int("count", foundCount).Str("peerID", relayID.String()).Msg("Fetch complete")
 			if foundCount > 0 {
 				logger.Info().Int("count", foundCount).Msg("Fetch complete")
 			}
-			// Send ACK to relay to confirm we received the messages
-			_ = s.SetWriteDeadline(time.Now().Add(2 * time.Second))
-			ackMsg := "ACK\n"
-			_, _ = s.Write([]byte(ackMsg))
-			AddBytesSent(len(ackMsg))
+			completed = true
 			break
 		}
 		if strings.HasPrefix(line, "ERROR") {
@@ -384,20 +453,30 @@ func FetchMailboxMessages(ctx context.Context, h host.Host, relayID peer.ID, pri
 			break
 		}
 
-		parts := strings.Split(line, " ")
-		if len(parts) < 4 || parts[0] != "MSG" {
+		parts := strings.Fields(line)
+		if len(parts) < 4 || parts[0] != "MSG" || len(parts) > 5 {
 			logger.Warn().Str("line", line).Msg("Mailbox fetch: ignored invalid/malformed response line from relay")
 			continue
+		}
+		if len(parts) == 5 {
+			rowID, parseErr := strconv.ParseInt(parts[4], 10, 64)
+			if parseErr != nil || rowID <= pageLastID {
+				logger.Warn().Str("line", line).Msg("Mailbox fetch: invalid or unordered mailbox row ID")
+				break
+			}
+			pageLastID = rowID
 		}
 
 		msgHash := parts[1]
 		// Check in-memory cache first (already marked true)
 		if statusVal, loaded := processedMailboxMessages.Load(msgHash); loaded && statusVal == true {
+			acknowledged = append(acknowledged, msgHash)
 			logger.Info().Str("hash", msgHash).Msg("Mailbox fetch: Message already processed (in-memory), skipping duplicate")
 			continue
 		}
 		// Check persistent database cache
 		if corestore.IsMailboxMessageProcessed(msgHash) {
+			acknowledged = append(acknowledged, msgHash)
 			processedMailboxMessages.Store(msgHash, true) // cache it
 			logger.Info().Str("hash", msgHash).Msg("Mailbox fetch: Message already processed (DB), skipping duplicate")
 
@@ -410,33 +489,33 @@ func FetchMailboxMessages(ctx context.Context, h host.Host, relayID peer.ID, pri
 					logger.Warn().Err(err).Str("hash", msgHash).Msg("Mailbox fetch: failed to retrieve message by hash from DB")
 				}
 			} else if msgID != "" {
-					// Skip signaling and error content — must never reach the UI
-					isSignaling := strings.Contains(content, `"msg_type":"call_signal"`) ||
-						strings.HasPrefix(content, `{"type":"offer"`) ||
-						strings.HasPrefix(content, `{"type":"answer"`) ||
-						strings.HasPrefix(content, `{"type":"candidate"`)
-					isError := strings.HasPrefix(content, "[Error:")
-					if isSignaling || isError {
-						logger.Debug().Str("hash", msgHash).Msg("Mailbox fetch: skipping re-dispatch of signaling/error content")
-					} else {
-						ts := time.Now().Format("02/01 15:04:05")
-						if MessageCallback != nil {
-							var groupID string
-							if msgType == "group" {
-								groupID = recipient
-							}
-							MessageCallback(MessageEvent{
-								Type:      msgType,
-								Timestamp: ts,
-								Sender:    sender,
-								GroupID:   groupID,
-								Content:   content,
-								MsgID:     msgID,
-							})
-						}
-					}
+				// Skip signaling and error content — must never reach the UI
+				isSignaling := strings.Contains(content, `"msg_type":"call_signal"`) ||
+					strings.HasPrefix(content, `{"type":"offer"`) ||
+					strings.HasPrefix(content, `{"type":"answer"`) ||
+					strings.HasPrefix(content, `{"type":"candidate"`)
+				isError := strings.HasPrefix(content, "[Error:")
+				if isSignaling || isError {
+					logger.Debug().Str("hash", msgHash).Msg("Mailbox fetch: skipping re-dispatch of signaling/error content")
 				} else {
-					logger.Warn().Str("hash", msgHash).Msg("Mailbox fetch: message by hash in DB has empty msgID")
+					ts := time.Now().Format("02/01 15:04:05")
+					if MessageCallback != nil {
+						var groupID string
+						if msgType == "group" {
+							groupID = recipient
+						}
+						MessageCallback(MessageEvent{
+							Type:      msgType,
+							Timestamp: ts,
+							Sender:    sender,
+							GroupID:   groupID,
+							Content:   content,
+							MsgID:     msgID,
+						})
+					}
+				}
+			} else {
+				logger.Warn().Str("hash", msgHash).Msg("Mailbox fetch: message by hash in DB has empty msgID")
 			}
 			continue
 		}
@@ -488,6 +567,15 @@ func FetchMailboxMessages(ctx context.Context, h host.Host, relayID peer.ID, pri
 			continue
 		}
 
+		pub, pubErr := senderPublicKey(h, senderID)
+		if pubErr != nil {
+			processedMailboxMessages.Delete(msgHash)
+			continue
+		}
+		if _, err := VerifySignedEnvelope(string(payload), pub); err != nil {
+			processedMailboxMessages.Delete(msgHash)
+			continue
+		}
 		foundCount++
 		fetched = append(fetched, fetchedEnvelope{
 			senderID: senderID,
@@ -498,8 +586,11 @@ func FetchMailboxMessages(ctx context.Context, h host.Host, relayID peer.ID, pri
 
 	// Sort stable so X3DH handshakes are processed before DR messages
 	sort.SliceStable(fetched, func(i, j int) bool {
-		isX3DHi := strings.HasPrefix(fetched[i].payload, "X3DH:")
-		isX3DHj := strings.HasPrefix(fetched[j].payload, "X3DH:")
+		var ei, ej SignedMailboxEnvelope
+		_ = json.Unmarshal([]byte(fetched[i].payload), &ei)
+		_ = json.Unmarshal([]byte(fetched[j].payload), &ej)
+		isX3DHi := strings.HasPrefix(ei.Payload, "X3DH:")
+		isX3DHj := strings.HasPrefix(ej.Payload, "X3DH:")
 		if isX3DHi && !isX3DHj {
 			return true
 		}
@@ -507,6 +598,27 @@ func FetchMailboxMessages(ctx context.Context, h host.Host, relayID peer.ID, pri
 	})
 
 	for _, msg := range fetched {
-		ProcessSecureEnvelope(ctx, h, msg.senderID, msg.payload, msg.msgHash)
+		if ProcessSecureEnvelope(ctx, h, msg.senderID, msg.payload, msg.msgHash) {
+			acknowledged = append(acknowledged, msg.msgHash)
+		}
 	}
+	cursorSaved := false
+	if completed && pagedResponse {
+		if err := corestore.SaveMailboxFetchCursor(coord, relayID.String(), nextCursor); err != nil {
+			logger.Warn().Err(err).Str("peerID", relayID.String()).Int64("cursor", nextCursor).Msg("Mailbox fetch: failed to persist pagination cursor")
+		} else {
+			cursorSaved = true
+		}
+	}
+	if completed {
+		_ = s.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		ack := "ACK_NONE\n"
+		if len(acknowledged) > 0 {
+			ack = "ACK " + strings.Join(acknowledged, " ") + "\n"
+		}
+		if _, err := s.Write([]byte(ack)); err == nil {
+			AddBytesSent(len(ack))
+		}
+	}
+	return completed && pagedResponse && cursorSaved && nextCursor > cursor
 }

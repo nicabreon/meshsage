@@ -415,9 +415,10 @@ func TestGroupLocalKeyHistoryAndRecovery(t *testing.T) {
 	}
 
 	// decryptGroupMsg harus sukses mendekripsi menggunakan key0 dari history
-	decryptedPlaintext, err := decryptGroupMsg(meta, gMsg)
+	decryptedPlaintext, nextKey, err := decryptGroupMsg(meta, gMsg)
 	require.NoError(t, err)
 	assert.Equal(t, plaintext, decryptedPlaintext)
+	assert.Nil(t, nextKey, "historical-key decryption must not advance the active key")
 }
 
 // TestEnsureColumn memverifikasi penambahan kolom secara dinamis menggunakan EnsureColumn

@@ -3,8 +3,11 @@ package protocol
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -18,7 +21,10 @@ import (
 )
 
 // ProcessSecureEnvelope menangani dekripsi X3DH dan pemrosesan JSON payload
-func ProcessSecureEnvelope(ctx context.Context, h host.Host, senderID peer.ID, envelope string, msgHash string) {
+func ProcessSecureEnvelope(ctx context.Context, h host.Host, senderID peer.ID, envelope string, msgHash string) (success bool) {
+	if h == nil || senderID == "" || len(envelope) == 0 || len(envelope) > MaxMessageSize {
+		return false
+	}
 	// Update last active status of the peer
 	connType := "relay"
 	relayVia := ""
@@ -49,24 +55,37 @@ func ProcessSecureEnvelope(ctx context.Context, h host.Host, senderID peer.ID, e
 	}
 	UpdatePeerActivity(senderID.String(), connType, relayVia)
 
-	success := false
-
-	// Detect and unwrap SignedMailboxEnvelope if present
+	// Mailbox relays are not trusted to authenticate the sender for us.
 	actualEnvelope := envelope
 	if strings.HasPrefix(envelope, "{") {
-		var signedEnv SignedMailboxEnvelope
-		if err := json.Unmarshal([]byte(envelope), &signedEnv); err == nil && signedEnv.Payload != "" {
-			actualEnvelope = signedEnv.Payload
+		pub, err := senderPublicKey(h, senderID)
+		if err != nil {
+			return false
 		}
+		actualEnvelope, err = VerifySignedEnvelope(envelope, pub)
+		if err != nil {
+			logger.Warn().Err(err).Msg("Rejecting unauthenticated mailbox envelope")
+			processedMailboxMessages.Delete(msgHash)
+			return false
+		}
+	} else if msgHash != "" {
+		processedMailboxMessages.Delete(msgHash)
+		return false
 	}
 	envelope = actualEnvelope
 
-	envHashBytes := sha256.Sum256([]byte(envelope))
+	envHashBytes := sha256.Sum256([]byte(senderID.String() + "\x00" + h.ID().String() + "\x00" + envelope))
 	envHash := fmt.Sprintf("%x", envHashBytes)
+	sessionMu := getSessionLock(senderID.String())
+	sessionMu.Lock()
+	defer sessionMu.Unlock()
 
+	durable := false
 	defer func() {
-		if success {
-			_ = corestore.SaveProcessedEnvelope(envHash)
+		if success && !durable && envelope != "REQUEST_X3DH" {
+			if err := corestore.SaveProcessedEnvelope(envHash); err != nil {
+				success = false
+			}
 		}
 		if msgHash != "" {
 			if success {
@@ -82,7 +101,40 @@ func ProcessSecureEnvelope(ctx context.Context, h host.Host, senderID peer.ID, e
 	if corestore.IsEnvelopeProcessed(envHash) {
 		logger.Info().Str("envHash", envHash[:8]).Msg("ProcessSecureEnvelope: Envelope ciphertext already processed, skipping duplicate")
 		success = true
+		durable = true
 		return
+	}
+
+	// Persist authenticated plaintext with cryptographic progress before delivery.
+	// A failed handler can retry the durable payload without reusing a message key.
+	deliverReceived := func(env MessageEnvelope) bool {
+		var effects []func()
+		deliveryCtx := context.WithValue(ctx, receivedEffectsKey{}, &effects)
+		if !handleIncomingPayload(deliveryCtx, h, senderID, env, msgHash) {
+			return false
+		}
+		if err := corestore.CompleteReceivedEnvelope(envHash); err != nil {
+			return false
+		}
+		durable = true
+		for _, effect := range effects {
+			effect()
+		}
+		if strings.HasPrefix(envelope, "X3DH:") {
+			go sendHandshakeAck(ctx, h, senderID)
+		}
+		return true
+	}
+	pendingPlaintext, pendingErr := corestore.LoadPendingReceivedEnvelope(envHash)
+	if pendingErr == nil {
+		env, err := validateDecryptedPayload(h, senderID, []byte(pendingPlaintext))
+		if err != nil {
+			return false
+		}
+		return deliverReceived(env)
+	}
+	if !errors.Is(pendingErr, sql.ErrNoRows) {
+		return false
 	}
 
 	envType := "UNKNOWN"
@@ -101,6 +153,8 @@ func ProcessSecureEnvelope(ctx context.Context, h host.Host, senderID peer.ID, e
 	var encryptedPayloadB64 string
 	var isX3DH bool
 	var keyID string
+	var initialSession *corecrypto.SessionState
+	var incomingEpoch string
 
 	if strings.HasPrefix(envelope, "RESET:") {
 		parts := strings.SplitN(envelope, ":", 3)
@@ -110,23 +164,16 @@ func ProcessSecureEnvelope(ctx context.Context, h host.Host, senderID peer.ID, e
 		}
 		timestampStr := parts[1]
 		sigB64 := parts[2]
+		ts, err := strconv.ParseInt(timestampStr, 10, 64)
+		if err != nil || ts < time.Now().Add(-5*time.Minute).Unix() || ts > time.Now().Add(time.Minute).Unix() {
+			return false
+		}
 
 		// Try ExtractPublicKey first (works for Ed25519 inline peer IDs)
 		// Fall back to peerstore if not available (e.g. RSA, secp256k1)
-		pubKey, err := senderID.ExtractPublicKey()
-		if err != nil || pubKey == nil {
-			pubKey = h.Peerstore().PubKey(senderID)
-			if pubKey == nil {
-				logger.Warn().Str("senderID", senderID.String()).Msg("RESET: sender public key not available, accepting reset without verification")
-				// Accept the reset unconditionally if we have no way to verify
-				if delErr := corestore.DeleteSession(senderID.String()); delErr != nil {
-					logger.Error().Err(delErr).Str("senderID", senderID.String()).Msg("RESET: failed to delete session state (unverified)")
-				}
-				// Ask sender to restart X3DH
-				go sendRequestX3DH(ctx, h, senderID)
-				success = true
-				return
-			}
+		pubKey, err := senderPublicKey(h, senderID)
+		if err != nil {
+			return false
 		}
 
 		dataToVerify := []byte(fmt.Sprintf("RESET:%s:%s:%s", timestampStr, senderID.String(), h.ID().String()))
@@ -144,35 +191,78 @@ func ProcessSecureEnvelope(ctx context.Context, h host.Host, senderID peer.ID, e
 
 		// Signature is valid! Delete the session state for the sender
 		logger.Info().Str("senderID", senderID.String()).Msg("RESET: Session reset request verified. Deleting session state.")
-		if err := corestore.DeleteSession(senderID.String()); err != nil {
+		if err := corestore.ResetSessionForEnvelope(senderID.String(), envHash); err != nil {
 			logger.Error().Err(err).Str("senderID", senderID.String()).Msg("RESET: failed to delete session state")
+			return false
 		}
+		durable = true
 		// Ask sender to re-initiate X3DH so both sides are in sync
 		go sendRequestX3DH(ctx, h, senderID)
 		success = true
 		return
 	}
 
-	if strings.HasPrefix(envelope, "REQUEST_X3DH") {
+	if envelope == "REQUEST_X3DH" || strings.HasPrefix(envelope, "REQUEST_X3DH:") {
+		if envelope == "REQUEST_X3DH" {
+			// Legacy recovery controls require an authenticated live peer.
+			if msgHash != "" {
+				return false
+			}
+		} else {
+			parts := strings.Split(envelope, ":")
+			if len(parts) != 4 {
+				return false
+			}
+			ts, err := strconv.ParseInt(parts[1], 10, 64)
+			if err != nil || ts < time.Now().Add(-5*time.Minute).UnixNano() || ts > time.Now().Add(time.Minute).UnixNano() {
+				return false
+			}
+			nonce, err := hex.DecodeString(parts[2])
+			if err != nil || len(nonce) != 16 {
+				return false
+			}
+			pub, err := senderPublicKey(h, senderID)
+			if err != nil {
+				return false
+			}
+			sig, err := base64.StdEncoding.DecodeString(parts[3])
+			if err != nil {
+				return false
+			}
+			valid, err := pub.Verify([]byte(strings.Join(parts[:3], ":")+":"+senderID.String()+":"+h.ID().String()), sig)
+			if err != nil || !valid {
+				return false
+			}
+		}
 		// Counterparty's pre-key was not found or their session is corrupt.
 		// Clear our local session and automatically re-initiate a fresh X3DH
 		// so the handshake completes without requiring the user to send a message.
 		logger.Info().Str("senderID", senderID.String()).Msg("REQUEST_X3DH: Clearing local session and auto-reinitiating fresh X3DH handshake.")
-		_ = corestore.DeleteSession(senderID.String())
-		_ = corestore.ClearSkippedKeys(senderID.String())
+		if envelope != "REQUEST_X3DH" {
+			if err := corestore.ResetSessionForEnvelope(senderID.String(), envHash); err != nil {
+				return false
+			}
+			durable = true
+		} else if err := corestore.DeleteSession(senderID.String()); err != nil {
+			return false
+		}
 		// Re-initiate after a brief delay to give the remote node time to upload
 		// fresh pre-keys if they just started up (avoids immediate 'no pre-key' failure).
 		// After X3DH re-handshake completes, retry any recently sent messages
 		// that the receiver couldn't decrypt (their ratchet key was stale).
 		go func(target peer.ID) {
-			time.Sleep(2 * time.Second)
+			if !waitForX3DHRecovery(ctx, target) {
+				return
+			}
 			sendHandshakeAck(ctx, h, target)
 			// X3DH ACK selesai → session baru sudah tersedia di kedua sisi.
 			// Tunggu sebentar untuk memastikan ACK diterima dan session di-save,
 			// lalu re-send semua pesan yang sebelumnya gagal di-decrypt oleh receiver.
 			privKey := h.Peerstore().PrivKey(h.ID())
 			if privKey != nil {
-				time.Sleep(500 * time.Millisecond)
+				if !waitForContext(ctx, 500*time.Millisecond) {
+					return
+				}
 				retrySentMessages(ctx, h, privKey, target)
 			}
 		}(senderID)
@@ -181,160 +271,7 @@ func ProcessSecureEnvelope(ctx context.Context, h host.Host, senderID peer.ID, e
 	}
 
 	if strings.HasPrefix(envelope, "DR:") {
-		// 1. Jalur Double Ratchet (Per-message Keys)
-		parts := strings.SplitN(envelope, ":", 2)
-		if len(parts) < 2 {
-			logger.Error().Msg("ProcessSecureEnvelope: DR envelope format invalid (missing parts)")
-			return
-		}
-
-		// Format DR:RatchetPub|PN|N|Ciphertext
-		rawPayload, _ := base64.StdEncoding.DecodeString(parts[1])
-		payloadStr := string(rawPayload)
-		headerParts := strings.SplitN(payloadStr, "|", 4)
-
-		if len(headerParts) == 4 {
-			counter, _ := strconv.ParseUint(headerParts[2], 10, 32)
-
-			// BUG-03: Lock per-peer agar tidak ada race condition pada session state
-			sessionMu := getSessionLock(senderID.String())
-			sessionMu.Lock()
-			defer sessionMu.Unlock()
-
-			// A. Cek Skipped Keys dulu
-			remoteRatchetPub, _ := base64.StdEncoding.DecodeString(headerParts[0])
-			skippedKey, skippedErr := corestore.GetSkippedKey(senderID.String(), remoteRatchetPub, uint32(counter))
-			if skippedErr == nil {
-				logger.Info().Str("peerID", senderID.String()).Uint32("counter", uint32(counter)).Msg("DR: Using skipped message key")
-				// BUG-02 FIX: Gunakan DecryptMessage (bukan DecryptMessageRaw) karena
-				// EncryptWithRatchet menggunakan EncryptMessage yang menyertakan gzip.
-				plaintext, decErr := corecrypto.DecryptMessage(skippedKey, headerParts[3])
-				if decErr == nil {
-					// Skipped key berhasil — pesan sudah didekripsi
-					if processDecryptedPayload(ctx, h, senderID, []byte(plaintext), msgHash) {
-						success = true
-					}
-					return
-				}
-				// Skipped key stale/corrupt dari epoch lama (GetSkippedKey sudah hapus atomik).
-				// JANGAN return — fall through ke jalur ratchet normal di bawah.
-				// Counter yang sama di session baru harus bisa didekripsi via ratchet biasa.
-				logger.Warn().Str("peerID", senderID.String()).Uint32("counter", uint32(counter)).Err(decErr).Msg("DR: Stale skipped key failed, falling through to normal ratchet")
-			}
-
-			// B. Jalur Standard Ratchet
-			// Dicapai saat: (1) tidak ada skipped key, atau (2) skipped key stale/gagal decrypt.
-			remoteIdentityB64, rootB64, sendB64, recvB64, remoteRatchetB64, localRatchetPrivB64, localRatchetPubB64, n, m, pn, outboundMsgsSinceRatchet, err := corestore.LoadSession(senderID.String())
-			if err != nil || rootB64 == "" {
-				logger.Warn().Str("peerID", senderID.String()).Msg("No session found for DR. Retrying in background after 3s in case X3DH is arriving...")
-				go func() {
-					time.Sleep(3 * time.Second)
-					_, rootB64Retry, _, _, _, _, _, _, _, _, _, _ := corestore.LoadSession(senderID.String())
-					if rootB64Retry != "" {
-						ProcessSecureEnvelope(ctx, h, senderID, actualEnvelope, msgHash)
-					} else {
-						logger.Error().Str("peerID", senderID.String()).Msg("No session found for E2EE decryption after wait. Sending REQUEST_X3DH.")
-						go sendRequestX3DH(ctx, h, senderID)
-						pushDecryptionErrorToUI(h, senderID, "No E2EE session found for decryption (requires X3DH handshake)")
-					}
-				}()
-				success = false
-				return
-			}
-
-			rootKey, _ := base64.StdEncoding.DecodeString(rootB64)
-			sendChain, _ := base64.StdEncoding.DecodeString(sendB64)
-			recvChain, _ := base64.StdEncoding.DecodeString(recvB64)
-			remoteRatchetPub = nil
-			remoteRatchetPub, _ = base64.StdEncoding.DecodeString(remoteRatchetB64)
-			localRatchetPriv, _ := base64.StdEncoding.DecodeString(localRatchetPrivB64)
-			localRatchetPub, _ := base64.StdEncoding.DecodeString(localRatchetPubB64)
-
-			if len(recvChain) == 0 {
-				recvChain = rootKey
-			}
-
-			session := &corecrypto.SessionState{
-				PeerID:                       senderID.String(),
-				RootKey:                      rootKey,
-				SendChainKey:                 sendChain,
-				RecvChainKey:                 recvChain,
-				RemoteRatchetPubkey:          remoteRatchetPub,
-				LocalRatchetPrivkey:          localRatchetPriv,
-				LocalRatchetPubkey:           localRatchetPub,
-				N:                            n,
-				M:                            m,
-				PN:                           pn,
-				OutboundMessagesSinceRatchet: outboundMsgsSinceRatchet,
-			}
-
-			plaintext, skipped, err := session.DecryptWithRatchet(payloadStr)
-			if err != nil {
-				logger.Warn().Str("peerID", senderID.String()).Err(err).Msg("DR Decryption failed. Retrying in background after 3s in case X3DH is arriving...")
-				go func() {
-					time.Sleep(3 * time.Second)
-					_, rootB64Retry, _, _, _, _, _, _, _, _, _, _ := corestore.LoadSession(senderID.String())
-					if rootB64Retry != rootB64 { // Session has been updated!
-						ProcessSecureEnvelope(ctx, h, senderID, actualEnvelope, msgHash)
-					} else {
-						// Check if session was updated very recently (e.g. within 15 seconds)
-						updatedAtStr, updateErr := corestore.GetSessionUpdateTime(senderID.String())
-						isFresh := false
-						if updateErr == nil && updatedAtStr != "" {
-							// SQLite CURRENT_TIMESTAMP is in "2006-01-02 15:04:05" UTC layout
-							t, parseErr := time.Parse("2006-01-02 15:04:05", updatedAtStr)
-							if parseErr == nil {
-								diff := time.Now().UTC().Sub(t)
-								if diff < 15*time.Second && diff > -15*time.Second {
-									isFresh = true
-								}
-							}
-						}
-
-						if isFresh {
-							logger.Warn().Str("peerID", senderID.String()).Err(err).Msg("DR Decryption failed but session was updated recently. Skipping session deletion to avoid disruption.")
-							pushDecryptionErrorToUI(h, senderID, "Double Ratchet decryption failed (legacy message): "+err.Error())
-						} else {
-							logger.Error().Str("peerID", senderID.String()).Err(err).Msg("DR Decryption still failing after wait. Clearing session and requesting fresh X3DH.")
-							_ = corestore.DeleteSession(senderID.String())
-							_ = corestore.ClearSkippedKeys(senderID.String())
-							go sendRequestX3DH(ctx, h, senderID)
-							pushDecryptionErrorToUI(h, senderID, "Double Ratchet decryption failed: "+err.Error())
-						}
-					}
-				}()
-				success = false
-				return
-			}
-
-			// Berhasil dekripsi! Simpan state baru
-			// We no longer clear skipped keys on DH ratchet step because skipped keys are now
-			// correctly isolated by ratchet epoch (ratchet_pub) in the database.
-			// Old epoch keys are kept so out-of-order messages from the old epoch can still be decrypted.
-			corestore.SaveSession(senderID.String(), remoteIdentityB64,
-				base64.StdEncoding.EncodeToString(session.RootKey),
-				base64.StdEncoding.EncodeToString(session.SendChainKey),
-				base64.StdEncoding.EncodeToString(session.RecvChainKey),
-				base64.StdEncoding.EncodeToString(session.RemoteRatchetPubkey),
-				base64.StdEncoding.EncodeToString(session.LocalRatchetPrivkey),
-				base64.StdEncoding.EncodeToString(session.LocalRatchetPubkey),
-				session.N, session.M, session.PN, session.OutboundMessagesSinceRatchet)
-
-			// Simpan skipped keys
-			for _, sk := range skipped {
-				corestore.SaveSkippedKey(senderID.String(), sk.RatchetPub, sk.Counter, sk.MsgKey)
-			}
-
-			logger.Info().Str("senderID", senderID.String()).Msg("ProcessSecureEnvelope: Double Ratchet envelope decrypted successfully")
-			if processDecryptedPayload(ctx, h, senderID, []byte(plaintext), msgHash) {
-				success = true
-			}
-			return
-		} else {
-			logger.Error().Int("parts", len(headerParts)).Msg("ProcessSecureEnvelope: DR payload header format invalid (must have 4 parts)")
-			return
-		}
-
+		return processRatchetEnvelope(ctx, h, senderID, envelope, envHash, deliverReceived)
 	} else if strings.HasPrefix(envelope, "X3DH:") {
 		// 2. Jalur Handshake X3DH (Lengkap)
 		logger.Info().Str("peerID", senderID.String()).Msg("Receiving new X3DH Handshake")
@@ -356,6 +293,8 @@ func ProcessSecureEnvelope(ctx context.Context, h host.Host, senderID peer.ID, e
 		} else {
 			encryptedPayloadB64 = parts[3]
 		}
+
+		incomingEpoch = x3dhEpochID(senderID, h.ID(), keyID, ePubB64, senderRatchetPubB64)
 
 		privKeyB64, err := corestore.FindPrivateKeyByID(keyID)
 		if err != nil || privKeyB64 == "" {
@@ -383,7 +322,6 @@ func ProcessSecureEnvelope(ctx context.Context, h host.Host, senderID peer.ID, e
 		bobPreKeyPubB64 := base64.StdEncoding.EncodeToString(bobPreKeyPub)
 
 		// Lakukan DH Receive Step awal menggunakan privKeyBytes (Bob_PreKey_Priv) dan senderRatchetPub
-		recvRootKey := aesKey
 		recvChainKey := []byte{}
 		if senderRatchetPubB64 != "" {
 			senderRatchetPubBytes, decErr := base64.StdEncoding.DecodeString(senderRatchetPubB64)
@@ -392,50 +330,34 @@ func ProcessSecureEnvelope(ctx context.Context, h host.Host, senderID peer.ID, e
 				if dhErr == nil {
 					res, err := corecrypto.HKDFExpand(recvChainSecret, "p2p-core-dh-ratchet", 64)
 					if err == nil {
-						recvRootKey = res[:32]
 						recvChainKey = res[32:]
 					}
 				}
 			}
 		}
 
-		// Generate local ratchet keypair baru untuk Bob
-		localRatchetPriv, localRatchetPub, _ := corecrypto.GenerateEphemeralKeypair()
-		localRatchetPrivB64 := base64.StdEncoding.EncodeToString(localRatchetPriv)
-		localRatchetPubB64 := base64.StdEncoding.EncodeToString(localRatchetPub)
-
-		// Lakukan DH Send Step awal
-		sendRootKey := recvRootKey
-		sendChainKey := []byte{}
-		if senderRatchetPubB64 != "" {
-			senderRatchetPubBytes, decErr := base64.StdEncoding.DecodeString(senderRatchetPubB64)
-			if decErr == nil {
-				sharedSecretSend, dhErr := corecrypto.DeriveSharedSecret(localRatchetPriv, senderRatchetPubBytes)
-				if dhErr == nil {
-					resSend, err := corecrypto.HKDFExpand(sharedSecretSend, "p2p-core-dh-ratchet", 64)
-					if err == nil {
-						sendRootKey = resSend[:32]
-						sendChainKey = resSend[32:]
-					}
-				}
-			}
+		localRatchetPriv, localRatchetPub, keyErr := corecrypto.GenerateEphemeralKeypair()
+		if keyErr != nil {
+			return false
+		}
+		senderRatchetPub, decodeErr := base64.StdEncoding.DecodeString(senderRatchetPubB64)
+		if decodeErr != nil || len(senderRatchetPub) != 32 {
+			return false
+		}
+		sendSecret, dhErr := corecrypto.DeriveSharedSecret(localRatchetPriv, senderRatchetPub)
+		if dhErr != nil {
+			return false
+		}
+		resSend, kdfErr := corecrypto.HKDFExpand(sendSecret, "p2p-core-dh-ratchet", 64)
+		if kdfErr != nil {
+			return false
+		}
+		initialSession = &corecrypto.SessionState{
+			RemoteIdentityKey: []byte(bobPreKeyPubB64), RootKey: resSend[:32],
+			SendChainKey: resSend[32:], RecvChainKey: recvChainKey,
+			RemoteRatchetPubkey: senderRatchetPub, LocalRatchetPrivkey: localRatchetPriv, LocalRatchetPubkey: localRatchetPub,
 		}
 
-		rootKeyB64 := base64.StdEncoding.EncodeToString(sendRootKey)
-		sendChainB64 := base64.StdEncoding.EncodeToString(sendChainKey)
-		recvChainB64 := base64.StdEncoding.EncodeToString(recvChainKey)
-
-		logger.Info().Str("rootKey", rootKeyB64[:6]).Msg("Initial session established")
-		// BUG-1 FIX: Clear ALL stale skipped keys from old epochs before saving new session.
-		// Old skipped keys (keyed by peerID+counter) belong to a different ratchet epoch
-		// and will always fail decryption with "cipher: message authentication failed".
-		if clearErr := corestore.ClearSkippedKeys(senderID.String()); clearErr != nil {
-			logger.Warn().Err(clearErr).Str("peerID", senderID.String()).Msg("X3DH: Failed to clear stale skipped keys")
-		} else {
-			logger.Debug().Str("peerID", senderID.String()).Msg("X3DH: Cleared stale skipped keys for new session")
-		}
-		// Simpan dengan SendChainKey, RecvChainKey dan ratchet keys terisi lengkap
-		corestore.SaveSession(senderID.String(), bobPreKeyPubB64, rootKeyB64, sendChainB64, recvChainB64, senderRatchetPubB64, localRatchetPrivB64, localRatchetPubB64, 0, 0, 0, 0)
 	} else {
 		snippet := envelope
 		if len(snippet) > 50 {
@@ -450,74 +372,106 @@ func ProcessSecureEnvelope(ctx context.Context, h host.Host, senderID peer.ID, e
 	encryptedPayload, _ := base64.StdEncoding.DecodeString(encryptedPayloadB64)
 	plaintextBytes, err := corecrypto.DecryptMessageRaw(aesKey, encryptedPayload)
 	if err != nil {
-		logger.Error().Str("peerID", senderID.String()).Err(err).Msg("E2EE X3DH Decryption failed (message authentication failed). Clearing bad session and requesting fresh X3DH.")
-		// Clear the bad session we just saved so next attempt starts clean
-		_ = corestore.DeleteSession(senderID.String())
-		_ = corestore.ClearSkippedKeys(senderID.String())
-		// Ask sender to restart with a new X3DH
-		go sendRequestX3DH(ctx, h, senderID)
+		logger.Error().Str("peerID", senderID.String()).Err(err).Msg("E2EE X3DH decryption failed; retaining existing session")
 		pushDecryptionErrorToUI(h, senderID, "X3DH decryption failed: "+err.Error())
 		return
 	}
-
-	// If this was an X3DH handshake, delete the consumed pre-key only after successful decryption
-	if isX3DH {
-		if err := corestore.DeletePreKeyByID(keyID); err != nil {
-			logger.Warn().Err(err).Str("keyID", keyID).Msg("Failed to delete consumed pre-key from local DB")
-		} else {
-			logger.Info().Str("keyID", keyID).Msg("Successfully deleted consumed pre-key from local DB after handshake decryption")
+	env, validationErr := validateDecryptedPayload(h, senderID, plaintextBytes)
+	if validationErr != nil {
+		return false
+	}
+	commit := corestore.ReceiveCommit{
+		EnvelopeHash: envHash, PeerID: senderID.String(), Plaintext: string(plaintextBytes),
+	}
+	if initialSession != nil {
+		commit.Session = receivedStoredSession(senderID.String(), string(initialSession.RemoteIdentityKey), initialSession)
+		commit.Session.EpochID = incomingEpoch
+		commit.Session.InitiatorID = senderID.String()
+		commit.NewSession = true
+		commit.ActivateSession = true
+		current, err := corestore.LoadSessionState(senderID.String())
+		if err == nil {
+			preferred, err := preferIncomingEpoch(current, *commit.Session, h.ID())
+			if err != nil {
+				return false
+			}
+			commit.ActivateSession = preferred
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return false
 		}
 	}
-
-	// X3DH Handshake ACK: send a silent ack back to the initiator.
-	// This forces B to encrypt using its newly established send-chain,
-	// which in turn causes A to perform a DH ratchet step when it decrypts
-	// the ACK — completing the bidirectional Double Ratchet session fully
-	// without any user-visible message being shown on either side.
-	go sendHandshakeAck(ctx, h, senderID)
-
+	if isX3DH {
+		commit.ConsumePreKeyID = keyID
+	}
+	if err := corestore.CommitReceivedEnvelope(commit); err != nil {
+		return false
+	}
 	logger.Info().Str("senderID", senderID.String()).Msg("ProcessSecureEnvelope: X3DH envelope decrypted successfully")
-	if processDecryptedPayload(ctx, h, senderID, plaintextBytes, msgHash) {
-		success = true
+	success = deliverReceived(env)
+	return
+}
+
+type receivedEffectsKey struct{}
+
+func emitReceivedEffect(ctx context.Context, effect func()) {
+	if effects, ok := ctx.Value(receivedEffectsKey{}).(*[]func()); ok {
+		*effects = append(*effects, effect)
+		return
+	}
+	effect()
+}
+
+func receivedStoredSession(peerID, remoteIdentity string, state *corecrypto.SessionState) *corestore.StoredSession {
+	encode := base64.StdEncoding.EncodeToString
+	return &corestore.StoredSession{
+		PeerID: peerID, RemoteIdentityKey: remoteIdentity,
+		RootKey: encode(state.RootKey), SendChainKey: encode(state.SendChainKey), RecvChainKey: encode(state.RecvChainKey),
+		RemoteRatchetPub: encode(state.RemoteRatchetPubkey), LocalRatchetPriv: encode(state.LocalRatchetPrivkey), LocalRatchetPub: encode(state.LocalRatchetPubkey),
+		N: state.N, M: state.M, PN: state.PN, OutboundMsgsSinceRatchet: state.OutboundMessagesSinceRatchet,
 	}
 }
 
-func processDecryptedPayload(ctx context.Context, h host.Host, senderID peer.ID, plaintextBytes []byte, msgHash string) bool {
-	// 4. Unmarshal JSON
+func validateDecryptedPayload(h host.Host, senderID peer.ID, plaintext []byte) (MessageEnvelope, error) {
 	var env MessageEnvelope
-	if err := json.Unmarshal(plaintextBytes, &env); err != nil {
-		logger.Error().Err(err).Str("plaintext", string(plaintextBytes)).Msg("processDecryptedPayload: failed to unmarshal decrypted JSON payload")
-		pushDecryptionErrorToUI(h, senderID, "Failed to parse decrypted message JSON: "+err.Error())
+	if len(plaintext) > MaxMessageSize {
+		return env, fmt.Errorf("payload too large")
+	}
+	if err := decodeSingleJSON(plaintext, &env); err != nil {
+		return env, err
+	}
+	if env.ID == "" {
+		return env, fmt.Errorf("missing message ID")
+	}
+	switch env.Type {
+	case MsgTypeText, MsgTypeFile, MsgTypeGroup, MsgTypeStatus, MsgTypeHandshakeAck, MsgTypeProfileKeyShare, MsgTypeProfileUpdate:
+	default:
+		return env, fmt.Errorf("unknown message type")
+	}
+	if env.PoWDiff < 0 || env.PoWDiff > 256 || !env.VerifyPoW() {
+		return env, fmt.Errorf("invalid proof of work")
+	}
+	if env.Signature != "" {
+		pub, err := senderPublicKey(h, senderID)
+		if err != nil {
+			return env, err
+		}
+		sig, err := base64.StdEncoding.DecodeString(env.Signature)
+		if err != nil {
+			return env, err
+		}
+		valid, err := pub.Verify([]byte(env.Content+env.ID), sig)
+		if err != nil || !valid {
+			return env, fmt.Errorf("invalid message signature")
+		}
+	}
+	return env, nil
+}
+
+func processDecryptedPayload(ctx context.Context, h host.Host, senderID peer.ID, plaintext []byte, msgHash string) bool {
+	env, err := validateDecryptedPayload(h, senderID, plaintext)
+	if err != nil {
 		return false
 	}
-	logger.Info().Str("msgID", env.ID).Str("type", env.Type).Msg("processDecryptedPayload: successfully unmarshaled decrypted JSON envelope")
-
-	// Verify Proof-of-Work if present
-	if env.PoWDiff > 0 {
-		if !env.VerifyPoW() {
-			logger.Warn().Str("peerID", senderID.String()).Str("msgID", env.ID).Msg("processDecryptedPayload: INVALID Proof of Work detected!")
-			return false
-		}
-		logger.Debug().Str("peerID", senderID.String()).Str("msgID", env.ID).Msg("Proof of Work verified successfully")
-	}
-
-	// 5. Verifikasi Signature
-	if env.Signature != "" {
-		pubKey, err := senderID.ExtractPublicKey()
-		if err == nil {
-			dataToVerify := []byte(env.Content + env.ID)
-			sigBytes, _ := base64.StdEncoding.DecodeString(env.Signature)
-			valid, _ := pubKey.Verify(dataToVerify, sigBytes)
-			if !valid {
-				logger.Warn().Str("peerID", senderID.String()).Msg("INVALID SIGNATURE detected!")
-				return false
-			}
-			logger.Debug().Str("peerID", senderID.String()).Msg("Message signature verified")
-		}
-	}
-
-	// 6. Handle Content
-	logger.Info().Str("msgID", env.ID).Str("senderID", senderID.String()).Msg("processDecryptedPayload: payload verification succeeded, handling content")
 	return handleIncomingPayload(ctx, h, senderID, env, msgHash)
 }
 
@@ -533,16 +487,6 @@ func pushDecryptionErrorToUI(h host.Host, senderID peer.ID, errStr string) {
 }
 
 func handleIncomingPayload(ctx context.Context, h host.Host, senderID peer.ID, env MessageEnvelope, msgHash string) bool {
-	if env.Sender != "" {
-		aliasHash := GetAliasCoordinate(env.Sender)
-		pubKey := h.Peerstore().PubKey(senderID)
-		var pubKeyBytes []byte
-		if pubKey != nil {
-			pubKeyBytes, _ = pubKey.Raw()
-		}
-		_ = corestore.SaveAlias(aliasHash, env.Sender, senderID.String(), pubKeyBytes)
-		logger.Info().Str("alias", env.Sender).Str("peerID", senderID.String()).Msg("handleIncomingPayload: saved/updated sender alias locally")
-	}
 
 	switch env.Type {
 	case MsgTypeProfileKeyShare:
@@ -555,7 +499,9 @@ func handleIncomingPayload(ctx context.Context, h host.Host, senderID peer.ID, e
 				cid = ""
 				path = ""
 			}
-			_ = corestore.SavePeerProfile(senderID.String(), name, cid, avatarKey, path)
+			if err := corestore.SavePeerProfile(senderID.String(), name, cid, avatarKey, path); err != nil {
+				return false
+			}
 			if cid != "" {
 				TriggerAvatarDownload(senderID.String(), cid, avatarKey)
 			}
@@ -575,7 +521,9 @@ func handleIncomingPayload(ctx context.Context, h host.Host, senderID peer.ID, e
 		}
 		if err := json.Unmarshal([]byte(env.Content), &payload); err == nil {
 			_, _, _, path, _ := corestore.GetPeerProfile(senderID.String())
-			_ = corestore.SavePeerProfile(senderID.String(), payload.DisplayName, payload.AvatarCID, payload.AvatarKey, path)
+			if err := corestore.SavePeerProfile(senderID.String(), payload.DisplayName, payload.AvatarCID, payload.AvatarKey, path); err != nil {
+				return false
+			}
 			if payload.AvatarCID != "" && payload.AvatarKey != "" {
 				TriggerAvatarDownload(senderID.String(), payload.AvatarCID, payload.AvatarKey)
 			}
@@ -593,7 +541,9 @@ func handleIncomingPayload(ctx context.Context, h host.Host, senderID peer.ID, e
 		logger.Info().Str("peerID", senderID.String()).Msg("X3DH handshake ACK received: bidirectional session established")
 		// Automatically send profile key share back to the sender
 		go func() {
-			time.Sleep(100 * time.Millisecond) // Let it settle
+			if !waitForContext(ctx, 100*time.Millisecond) {
+				return
+			}
 			if err := SendProfileKeyShare(ctx, h, senderID); err != nil {
 				logger.Warn().Err(err).Str("targetID", senderID.String()).Msg("Failed to auto-send profile key share on ACK receipt")
 			}
@@ -619,6 +569,9 @@ func handleIncomingPayload(ctx context.Context, h host.Host, senderID peer.ID, e
 			parts := strings.SplitN(env.Content, ":", 3)
 			if len(parts) == 3 {
 				groupID := parts[2]
+				if !isGroupMember(groupID, senderID.String()) || !isGroupMember(groupID, h.ID().String()) {
+					return false
+				}
 				logger.Info().
 					Str("group", groupID).
 					Str("requester", FormatPeerID(senderID.String())).
@@ -637,15 +590,29 @@ func handleIncomingPayload(ctx context.Context, h host.Host, senderID peer.ID, e
 			parts := strings.SplitN(env.Content, ":", 3)
 			if len(parts) == 3 {
 				groupID := parts[1]
+				if !isGroupMember(groupID, senderID.String()) || !isGroupMember(groupID, h.ID().String()) {
+					return false
+				}
 				keysStr := parts[2]
 				keyB64s := strings.Split(keysStr, ",")
+				if len(keyB64s) == 0 || len(keyB64s) > 20 {
+					return false
+				}
+				for _, encoded := range keyB64s {
+					key, err := base64.StdEncoding.DecodeString(encoded)
+					if err != nil || len(key) != 32 {
+						return false
+					}
+				}
 
 				// Process from oldest to newest so the newest becomes the active key
 				savedCount := 0
 				for i := len(keyB64s) - 1; i >= 0; i-- {
 					keyBytes, errDec := base64.StdEncoding.DecodeString(keyB64s[i])
 					if errDec == nil {
-						corestore.SaveGroupSenderKey(groupID, senderID.String(), keyBytes)
+						if err := corestore.SaveGroupSenderKey(groupID, senderID.String(), keyBytes); err != nil {
+							return false
+						}
 						savedCount++
 					}
 				}
@@ -672,14 +639,14 @@ func handleIncomingPayload(ctx context.Context, h host.Host, senderID peer.ID, e
 			}
 			if err := json.Unmarshal([]byte(inviteStr), &invite); err != nil {
 				logger.Error().Err(err).Msg("Failed to unmarshal GINVITE JSON")
-				return true
+				return false
 			}
 
 			// Verify Creator Signature
 			creatorID, errDec := peer.Decode(invite.Meta.CreatorID)
-			if errDec != nil {
+			if errDec != nil || creatorID != senderID || invite.Meta.GroupID == "" || (invite.Meta.GroupType != "SECURE" && invite.Meta.GroupType != "UNSECURE") {
 				logger.Error().Err(errDec).Str("creator", invite.Meta.CreatorID).Msg("Failed to decode creator peer ID")
-				return true
+				return false
 			}
 			pubKey := h.Peerstore().PubKey(creatorID)
 			var errExtract error
@@ -687,31 +654,53 @@ func handleIncomingPayload(ctx context.Context, h host.Host, senderID peer.ID, e
 				pubKey, errExtract = creatorID.ExtractPublicKey()
 				if errExtract != nil {
 					logger.Error().Err(errExtract).Str("creator", invite.Meta.CreatorID).Msg("Failed to extract creator public key")
-					return true
+					return false
 				}
 			}
 
-			dataToVerify := []byte(invite.Meta.GroupID + invite.Meta.GroupAlias + invite.Meta.CreatorID + fmt.Sprintf("%d", invite.Meta.CreatedAt))
+			dataToVerify := GroupMetadataSigningData(invite.Meta.GroupID, invite.Meta.GroupAlias, invite.Meta.CreatorID, invite.Meta.GroupType, invite.Meta.CreatedAt)
 			sigBytes, _ := base64.StdEncoding.DecodeString(invite.Meta.Signature)
 			valid, errVerify := pubKey.Verify(dataToVerify, sigBytes)
 			if errVerify != nil {
 				logger.Error().Err(errVerify).Msg("Error verifying GINVITE signature")
-				return true
+				return false
 			}
 			if !valid {
 				logger.Error().Str("group", invite.Meta.GroupAlias).Msg("Received GINVITE with INVALID signature!")
-				return true
+				return false
+			}
+			invited := false
+			for _, member := range invite.Members {
+				if member == h.ID().String() {
+					invited = true
+				}
+			}
+			if !invited {
+				return false
+			}
+
+			if invite.GKey != "" {
+				key, err := base64.StdEncoding.DecodeString(invite.GKey)
+				if err != nil || len(key) != 32 {
+					return false
+				}
 			}
 
 			errJoin := JoinGroupProper(ctx, h, h.Peerstore().PrivKey(h.ID()),
 				invite.Meta.GroupID, invite.Meta.GroupAlias, invite.Meta.CreatorID, invite.Meta.GroupType, invite.Meta.Signature, invite.Meta.CreatedAt, invite.Members)
 			if errJoin != nil {
 				logger.Error().Err(errJoin).Str("group", invite.Meta.GroupAlias).Msg("Failed to join group in GINVITE handler")
+				return false
 			}
 
 			if invite.GKey != "" {
-				keyBytes, _ := base64.StdEncoding.DecodeString(invite.GKey)
-				_ = corestore.SaveGroupSenderKey(invite.Meta.GroupID, invite.Meta.CreatorID, keyBytes)
+				keyBytes, keyErr := base64.StdEncoding.DecodeString(invite.GKey)
+				if keyErr != nil || len(keyBytes) != 32 {
+					return false
+				}
+				if err := corestore.SaveGroupSenderKey(invite.Meta.GroupID, invite.Meta.CreatorID, keyBytes); err != nil {
+					return false
+				}
 				// Flush any buffered messages waiting for the creator's key
 				go FlushPendingGroupMessages(invite.Meta.GroupID, invite.Meta.CreatorID)
 			}
@@ -728,7 +717,9 @@ func handleIncomingPayload(ctx context.Context, h host.Host, senderID peer.ID, e
 
 		// Persist to SQLite only for actual user-visible chat messages
 		if !isCallSignal(env.Content) {
-			corestore.SaveMessage(senderID.String(), h.ID().String(), env.Content, env.ID, msgHash, "direct", "unread", env.Timestamp)
+			if err := corestore.SaveMessage(senderID.String(), h.ID().String(), env.Content, env.ID, msgHash, "direct", "unread", env.Timestamp); err != nil {
+				return false
+			}
 		}
 
 		logger.Info().Str("senderID", senderID.String()).Str("msgID", env.ID).Msg("Received standard text message successfully")
@@ -744,25 +735,31 @@ func handleIncomingPayload(ctx context.Context, h host.Host, senderID peer.ID, e
 
 		logger.Displayf("\033[92m[%s] [Message from %s]: %s\033[0m\n", ts, FormatSender(senderID.String()), env.Content)
 
-		if MessageCallback != nil {
-			MessageCallback(MessageEvent{
-				Type:      "direct",
-				MsgID:     env.ID,
-				Timestamp: ts,
-				Sender:    senderID.String(),
-				Content:   env.Content,
-				UnixTime:  env.Timestamp / 1e6,
-			})
-			// OTOMATIS: Kirim status "delivered" (Centang 2)
-			go SendStatusUpdate(ctx, h, senderID, env.ID, StatusDelivered)
-		} else {
-			logger.Info().Msg("Callback is nil for message")
-		}
+		emitReceivedEffect(ctx, func() {
+			if MessageCallback != nil {
+				MessageCallback(MessageEvent{
+					Type:      "direct",
+					MsgID:     env.ID,
+					Timestamp: ts,
+					Sender:    senderID.String(),
+					Content:   env.Content,
+					UnixTime:  env.Timestamp / 1e6,
+				})
+				// OTOMATIS: Kirim status "delivered" (Centang 2)
+				if ctx.Err() == nil {
+					go SendStatusUpdate(ctx, h, senderID, env.ID, StatusDelivered)
+				}
+			} else {
+				logger.Info().Msg("Callback is nil for message")
+			}
+		})
 		return true
 
 	case MsgTypeFile:
 		// Persist to SQLite
-		corestore.SaveMessage(senderID.String(), h.ID().String(), env.Content, env.ID, msgHash, "file", "unread", env.Timestamp)
+		if err := corestore.SaveMessage(senderID.String(), h.ID().String(), env.Content, env.ID, msgHash, "file", "unread", env.Timestamp); err != nil {
+			return false
+		}
 
 		parts := strings.Split(env.Content, ":")
 		if len(parts) >= 4 {
@@ -776,17 +773,19 @@ func handleIncomingPayload(ctx context.Context, h host.Host, senderID peer.ID, e
 
 			logger.Displayf("\033[92m[%s] [FILE from %s]: %s (%s bytes)\033[0m\n", ts, FormatSender(senderID.String()), parts[2], parts[3])
 			logger.Displayf("\033[33m>> To download, use: /download %s %s\033[0m\n", parts[0], parts[1])
-			if MessageCallback != nil {
-				MessageCallback(MessageEvent{
-					Type:      "file",
-					Timestamp: ts,
-					Sender:    senderID.String(),
-					Content:   env.Content,
-					UnixTime:  env.Timestamp / 1e6,
-				})
-			} else {
-				logger.Info().Msg("Callback is nil for file")
-			}
+			emitReceivedEffect(ctx, func() {
+				if MessageCallback != nil {
+					MessageCallback(MessageEvent{
+						Type:      "file",
+						Timestamp: ts,
+						Sender:    senderID.String(),
+						Content:   env.Content,
+						UnixTime:  env.Timestamp / 1e6,
+					})
+				} else {
+					logger.Info().Msg("Callback is nil for file")
+				}
+			})
 		}
 		return true
 

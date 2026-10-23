@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"encoding/base64"
 	"fmt"
 	"strings"
@@ -70,12 +71,17 @@ func DeleteGroupMetadata(groupID string) error {
 	if DB == nil {
 		return fmt.Errorf("database not initialized")
 	}
-	_, err1 := DB.Exec(`DELETE FROM group_metadata WHERE group_id = ?`, groupID)
-	_, err2 := DB.Exec(`DELETE FROM group_members_v2 WHERE group_id = ?`, groupID)
-	if err1 != nil {
-		return err1
+	tx, err := DB.Begin()
+	if err != nil {
+		return err
 	}
-	return err2
+	defer tx.Rollback()
+	for _, table := range []string{"group_metadata", "group_members_v2", "group_local_keys", "group_local_key_history", "group_sender_keys", "group_sender_key_history"} {
+		if _, err := tx.Exec("DELETE FROM "+table+" WHERE group_id = ?", groupID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // AddGroupMemberV2 inserts or updates a group member with their role.
@@ -112,95 +118,66 @@ func GetGroupMembersV2(groupID string) ([]GroupMemberV2, error) {
 	var members []GroupMemberV2
 	for rows.Next() {
 		var m GroupMemberV2
-		if err := rows.Scan(&m.PeerID, &m.Role); err == nil {
-			members = append(members, m)
+		if err := rows.Scan(&m.PeerID, &m.Role); err != nil {
+			return nil, err
 		}
+		members = append(members, m)
 	}
-	return members, nil
+	return members, rows.Err()
 }
 
 // SaveGroupLocalKey saves the local sender key for a group (with history).
 func SaveGroupLocalKey(groupID string, key []byte) error {
-	keyB64 := base64.StdEncoding.EncodeToString(key)
-	_, err := DB.Exec(`INSERT OR REPLACE INTO group_local_keys (group_id, sender_key) VALUES (?, ?)`,
-		groupID, keyB64)
-	if err != nil {
-		return err
-	}
-	_, _ = DB.Exec(`INSERT OR IGNORE INTO group_local_key_history (group_id, sender_key) VALUES (?, ?)`,
-		groupID, keyB64)
-	// Prune history to keep only the last 20 keys
-	_, _ = DB.Exec(`DELETE FROM group_local_key_history WHERE group_id = ? AND rowid NOT IN (
-		SELECT rowid FROM group_local_key_history WHERE group_id = ? ORDER BY rowid DESC LIMIT 20
-	)`, groupID, groupID)
-	return nil
+	return saveGroupKey(groupID, "", key, true)
 }
 
 // GetGroupLocalKey retrieves the current local sender key for a group.
 func GetGroupLocalKey(groupID string) ([]byte, error) {
+	if DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
 	var keyStr string
 	err := DB.QueryRow(`SELECT sender_key FROM group_local_keys WHERE group_id = ?`, groupID).Scan(&keyStr)
 	if err != nil {
 		return nil, err
 	}
-	return base64.StdEncoding.DecodeString(keyStr)
+	return decodeStoredKey(keyStr)
 }
 
 // GetGroupLocalKeyHistory retrieves all historical local sender keys for a group.
 func GetGroupLocalKeyHistory(groupID string) ([][]byte, error) {
-	if DB == nil {
-		return nil, fmt.Errorf("database not initialized")
-	}
-	rows, err := DB.Query(`SELECT sender_key FROM group_local_key_history WHERE group_id = ? ORDER BY rowid DESC`, groupID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var keys [][]byte
-	for rows.Next() {
-		var keyStr string
-		if err := rows.Scan(&keyStr); err == nil {
-			if k, errDec := base64.StdEncoding.DecodeString(keyStr); errDec == nil {
-				keys = append(keys, k)
-			}
-		}
-	}
-	return keys, nil
+	return loadGroupKeyHistory(`SELECT sender_key FROM group_local_key_history WHERE group_id = ? ORDER BY rowid DESC`, groupID)
 }
 
 // SaveGroupSenderKey saves a peer's sender key for a group (with history).
 func SaveGroupSenderKey(groupID, senderID string, key []byte) error {
-	keyB64 := base64.StdEncoding.EncodeToString(key)
-	_, err := DB.Exec(`INSERT OR REPLACE INTO group_sender_keys (group_id, sender_id, sender_key) VALUES (?, ?, ?)`,
-		groupID, senderID, keyB64)
-	if err != nil {
-		return err
-	}
-	_, _ = DB.Exec(`INSERT OR IGNORE INTO group_sender_key_history (group_id, sender_id, sender_key) VALUES (?, ?, ?)`,
-		groupID, senderID, keyB64)
-	// Prune history to keep only the last 20 keys
-	_, _ = DB.Exec(`DELETE FROM group_sender_key_history WHERE group_id = ? AND sender_id = ? AND rowid NOT IN (
-		SELECT rowid FROM group_sender_key_history WHERE group_id = ? AND sender_id = ? ORDER BY rowid DESC LIMIT 20
-	)`, groupID, senderID, groupID, senderID)
-	return nil
+	return saveGroupKey(groupID, senderID, key, false)
 }
 
 // GetGroupSenderKey retrieves the current sender key from a specific peer in a group.
 func GetGroupSenderKey(groupID, senderID string) ([]byte, error) {
+	if DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
 	var keyStr string
 	err := DB.QueryRow(`SELECT sender_key FROM group_sender_keys WHERE group_id = ? AND sender_id = ?`,
 		groupID, senderID).Scan(&keyStr)
 	if err != nil {
 		return nil, err
 	}
-	return base64.StdEncoding.DecodeString(keyStr)
+	return decodeStoredKey(keyStr)
 }
 
 // GetGroupSenderKeyHistory retrieves all historical sender keys from a specific peer in a group.
 func GetGroupSenderKeyHistory(groupID, senderID string) ([][]byte, error) {
-	rows, err := DB.Query(`SELECT sender_key FROM group_sender_key_history WHERE group_id = ? AND sender_id = ? ORDER BY rowid DESC`,
-		groupID, senderID)
+	return loadGroupKeyHistory(`SELECT sender_key FROM group_sender_key_history WHERE group_id = ? AND sender_id = ? ORDER BY rowid DESC`, groupID, senderID)
+}
+
+func loadGroupKeyHistory(query string, args ...any) ([][]byte, error) {
+	if DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	rows, err := DB.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -209,11 +186,81 @@ func GetGroupSenderKeyHistory(groupID, senderID string) ([][]byte, error) {
 	var keys [][]byte
 	for rows.Next() {
 		var keyStr string
-		if err := rows.Scan(&keyStr); err == nil {
-			if k, errDec := base64.StdEncoding.DecodeString(keyStr); errDec == nil {
-				keys = append(keys, k)
-			}
+		if err := rows.Scan(&keyStr); err != nil {
+			return nil, err
+		}
+		key, err := decodeStoredKey(keyStr)
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	return keys, rows.Err()
+}
+
+// saveGroupKey updates the current key and its bounded history together. History
+// deduplication compares plaintext keys because encryption uses random nonces.
+func saveGroupKey(groupID, senderID string, key []byte, local bool) error {
+	if DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	storedKey, err := EncryptColumn(base64.StdEncoding.EncodeToString(key))
+	if err != nil {
+		return err
+	}
+	tx, err := DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	currentTable, historyTable := "group_sender_keys", "group_sender_key_history"
+	columns, values, condition := "group_id, sender_id, sender_key", "?, ?, ?", "group_id = ? AND sender_id = ?"
+	identity := []any{groupID, senderID}
+	if local {
+		currentTable, historyTable = "group_local_keys", "group_local_key_history"
+		columns, values, condition = "group_id, sender_key", "?, ?", "group_id = ?"
+		identity = []any{groupID}
+	}
+	args := append(append([]any{}, identity...), storedKey)
+	if _, err := tx.Exec("INSERT OR REPLACE INTO "+currentTable+" ("+columns+") VALUES ("+values+")", args...); err != nil {
+		return err
+	}
+	rows, err := tx.Query("SELECT sender_key FROM "+historyTable+" WHERE "+condition, identity...)
+	if err != nil {
+		return err
+	}
+	exists := false
+	for rows.Next() {
+		var existing string
+		if err := rows.Scan(&existing); err != nil {
+			rows.Close()
+			return err
+		}
+		decoded, err := decodeStoredKey(existing)
+		if err != nil {
+			rows.Close()
+			return err
+		}
+		if bytes.Equal(decoded, key) {
+			exists = true
 		}
 	}
-	return keys, nil
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if !exists {
+		if _, err := tx.Exec("INSERT INTO "+historyTable+" ("+columns+") VALUES ("+values+")", args...); err != nil {
+			return err
+		}
+	}
+	pruneArgs := append(append([]any{}, identity...), identity...)
+	if _, err := tx.Exec("DELETE FROM "+historyTable+" WHERE "+condition+" AND rowid NOT IN (SELECT rowid FROM "+historyTable+" WHERE "+condition+" ORDER BY rowid DESC LIMIT 20)", pruneArgs...); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

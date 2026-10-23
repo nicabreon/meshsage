@@ -2,8 +2,10 @@ package protocol
 
 import (
 	"context"
+	cryptorand "crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"time"
 
@@ -23,6 +25,9 @@ import (
 // secara bersamaan — semua pesan gagal tersebut akan dicoba kirim REQUEST_X3DH
 // tapi hanya 1 yang benar-benar terkirim, sisanya di-skip.
 func sendRequestX3DH(ctx context.Context, h host.Host, targetID peer.ID) {
+	if h == nil || ctx.Err() != nil {
+		return
+	}
 	const cooldownDuration = 30 * time.Second
 	peerKey := targetID.String()
 
@@ -38,8 +43,56 @@ func sendRequestX3DH(ctx context.Context, h host.Host, targetID peer.ID) {
 	}
 	x3dhRequestCooldown.Store(peerKey, now)
 
+	request, err := createX3DHRequest(h, targetID)
+	if err != nil {
+		logger.Warn().Err(err).Msg("Failed to sign X3DH recovery request")
+		return
+	}
 	logger.Info().Str("targetID", peerKey).Msg("Sending REQUEST_X3DH signal to peer")
-	_ = transmitEnvelope(ctx, h, targetID, "REQUEST_X3DH")
+	_ = transmitEnvelope(ctx, h, targetID, request)
+}
+
+func createX3DHRequest(h host.Host, targetID peer.ID) (string, error) {
+	if h == nil || targetID == "" {
+		return "", fmt.Errorf("missing host or target")
+	}
+	priv := h.Peerstore().PrivKey(h.ID())
+	if priv == nil {
+		return "", fmt.Errorf("missing signing key")
+	}
+	var nonce [16]byte
+	if _, err := cryptorand.Read(nonce[:]); err != nil {
+		return "", err
+	}
+	fields := fmt.Sprintf("REQUEST_X3DH:%d:%s", time.Now().UnixNano(), hex.EncodeToString(nonce[:]))
+	sig, err := priv.Sign([]byte(fields + ":" + h.ID().String() + ":" + targetID.String()))
+	if err != nil {
+		return "", err
+	}
+	return fields + ":" + base64.StdEncoding.EncodeToString(sig), nil
+}
+
+// Authenticated recovery must respect the normal initiation rate limit. A
+// session can disappear immediately after a handshake; a fixed two-second
+// retry would then be rejected by the five-second cooldown and never retried.
+func waitForX3DHRecovery(ctx context.Context, targetID peer.ID) bool {
+	if !waitForContext(ctx, 2*time.Second) {
+		return false
+	}
+	for {
+		last, ok := x3dhInitiateCooldown.Load(targetID.String())
+		lastTime, valid := last.(time.Time)
+		if !ok || !valid {
+			return ctx.Err() == nil
+		}
+		remaining := x3dhInitiateInterval - time.Since(lastTime)
+		if remaining <= 0 {
+			return ctx.Err() == nil
+		}
+		if !waitForContext(ctx, remaining) {
+			return false
+		}
+	}
 }
 
 // sendHandshakeAck is called by the X3DH receiver (B) after successfully decrypting
@@ -52,6 +105,9 @@ func sendRequestX3DH(ctx context.Context, h host.Host, targetID peer.ID) {
 // If the ACK cannot be delivered (peer offline), it falls back to mailbox storage
 // like any other message — the session will self-heal via the normal X3DH auto-recovery.
 func sendHandshakeAck(ctx context.Context, h host.Host, targetID peer.ID) {
+	if h == nil || ctx.Err() != nil {
+		return
+	}
 	privKey := h.Peerstore().PrivKey(h.ID())
 	if privKey == nil {
 		logger.Warn().Str("targetID", targetID.String()).Msg("sendHandshakeAck: local private key not available, skipping ACK")
@@ -69,7 +125,9 @@ func sendHandshakeAck(ctx context.Context, h host.Host, targetID peer.ID) {
 		logger.Info().Str("targetID", targetID.String()).Msg("sendHandshakeAck: X3DH ACK sent — bidirectional session is now complete")
 		// Automatically send profile key share right after ACK is sent
 		go func() {
-			time.Sleep(100 * time.Millisecond) // Let it settle
+			if !waitForContext(ctx, 100*time.Millisecond) {
+				return
+			}
 			if err := SendProfileKeyShare(ctx, h, targetID); err != nil {
 				logger.Warn().Err(err).Str("targetID", targetID.String()).Msg("Failed to auto-send profile key share after ACK")
 			}
@@ -101,12 +159,13 @@ func ProbeSessionWarmup(ctx context.Context, h host.Host, priv crypto.PrivKey, t
 	} else {
 		logger.Info().Str("targetID", targetID.String()).Msg("ProbeSessionWarmup: session warm-up probe successfully sent")
 		// Proactively share our E2EE profile key whenever we warm up the session
-		go func() {
-			time.Sleep(200 * time.Millisecond) // Let it settle
+		// Complete this delayed work before returning so callers may safely
+		// cancel their bounded operation context after ProbeSessionWarmup exits.
+		if waitForContext(ctx, 200*time.Millisecond) {
 			if err := SendProfileKeyShare(ctx, h, targetID); err != nil {
 				logger.Warn().Err(err).Str("targetID", targetID.String()).Msg("Failed to auto-send profile key share on warm-up probe success")
 			}
-		}()
+		}
 	}
 }
 
@@ -154,8 +213,26 @@ func SendSessionReset(ctx context.Context, h host.Host, targetID peer.ID) error 
 	resetEnvelope := fmt.Sprintf("RESET:%d:%s", timestamp, sigB64)
 
 	// Delete local session first to clean up local state
-	_ = corestore.DeleteSession(targetID.String())
+	lock := getSessionLock(targetID.String())
+	lock.Lock()
+	err = corestore.DeleteSession(targetID.String())
+	lock.Unlock()
+	if err != nil {
+		return err
+	}
 
 	logger.Info().Str("targetID", targetID.String()).Msg("Sending E2EE Session Reset signal to peer")
 	return transmitEnvelope(ctx, h, targetID, resetEnvelope)
+}
+
+// waitForContext prevents delayed retries from surviving node shutdown.
+func waitForContext(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return ctx.Err() == nil
+	}
 }

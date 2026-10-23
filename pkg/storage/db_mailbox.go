@@ -1,10 +1,14 @@
 package storage
 
-import "fmt"
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+)
 
 // MailboxMessage represents a pending offline message stored on a relay.
 type MailboxMessage struct {
-	ID           int    `json:"id"`
+	ID           int64  `json:"id"`
 	MsgHash      string `json:"msg_hash"`
 	RecipientID  string `json:"recipient_id"`
 	SenderPubkey string `json:"sender_pubkey"`
@@ -33,11 +37,25 @@ func DeleteMailboxMessageByHash(msgHash string) error {
 
 // GetMailboxMessages retrieves all pending messages for a recipient.
 func GetMailboxMessages(recipientID string) ([]MailboxMessage, error) {
+	return GetMailboxMessageBatch(recipientID, -1)
+}
+
+// GetMailboxMessageBatch bounds each fetch without truncating subsequent arrivals.
+func GetMailboxMessageBatch(recipientID string, limit int) ([]MailboxMessage, error) {
+	return GetMailboxMessageBatchAfter(recipientID, 0, limit)
+}
+
+// GetMailboxMessageBatchAfter advances through the queue independently of
+// acceptance, so retained failures cannot hide later messages forever.
+func GetMailboxMessageBatchAfter(recipientID string, afterID int64, limit int) ([]MailboxMessage, error) {
 	if DB == nil {
 		return nil, fmt.Errorf("database not initialized")
 	}
 
-	rows, err := DB.Query(`SELECT id, msg_hash, sender_pubkey, payload FROM mailbox WHERE recipient_id = ? ORDER BY timestamp ASC`, recipientID)
+	if afterID < 0 {
+		return nil, fmt.Errorf("invalid mailbox cursor")
+	}
+	rows, err := DB.Query(`SELECT id, msg_hash, sender_pubkey, payload FROM mailbox WHERE recipient_id = ? AND id > ? ORDER BY id ASC LIMIT ?`, recipientID, afterID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -51,7 +69,31 @@ func GetMailboxMessages(recipientID string) ([]MailboxMessage, error) {
 		}
 		messages = append(messages, msg)
 	}
-	return messages, nil
+	return messages, rows.Err()
+}
+
+func LoadMailboxFetchCursor(recipientID, relayID string) (int64, error) {
+	if DB == nil {
+		return 0, fmt.Errorf("database not initialized")
+	}
+	var cursor int64
+	err := DB.QueryRow("SELECT last_id FROM mailbox_fetch_cursors WHERE recipient_id = ? AND relay_id = ?", recipientID, relayID).Scan(&cursor)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return cursor, err
+}
+
+func SaveMailboxFetchCursor(recipientID, relayID string, cursor int64) error {
+	if DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	if recipientID == "" || relayID == "" || cursor < 0 {
+		return fmt.Errorf("invalid mailbox cursor identity or value")
+	}
+	_, err := DB.Exec(`INSERT INTO mailbox_fetch_cursors (recipient_id, relay_id, last_id) VALUES (?, ?, ?)
+		ON CONFLICT(recipient_id, relay_id) DO UPDATE SET last_id = excluded.last_id`, recipientID, relayID, cursor)
+	return err
 }
 
 // ClearMailboxMessages deletes messages after they've been delivered.

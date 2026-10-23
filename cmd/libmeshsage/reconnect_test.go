@@ -1,0 +1,283 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
+	mocknet "github.com/libp2p/go-libp2p/p2p/net/mock"
+	"github.com/multiformats/go-multiaddr"
+	"github.com/stretchr/testify/require"
+)
+
+func TestResumeCoordinatorCoalescesConcurrentCalls(t *testing.T) {
+	var coordinator resumeCoordinator
+	started := make(chan struct{})
+	release := make(chan struct{})
+	finished := make(chan struct{})
+	var runs atomic.Int32
+
+	reconnect := func(context.Context) {
+		runs.Add(1)
+		close(started)
+		<-release
+		close(finished)
+	}
+	require.True(t, coordinator.Start(context.Background(), reconnect))
+	<-started
+	firstStarted := coordinator.LastStarted()
+	require.False(t, firstStarted.IsZero())
+	require.False(t, coordinator.Start(context.Background(), reconnect))
+	require.Equal(t, firstStarted, coordinator.LastStarted(), "coalesced calls must not postpone the next periodic probe")
+	require.EqualValues(t, 1, runs.Load())
+	close(release)
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("resume reconnect did not finish")
+	}
+}
+
+func TestClientPeriodicRecoverySkipsHealthyProbesUntilDue(t *testing.T) {
+	now := time.Now()
+	tests := []struct {
+		name         string
+		clientOnly   bool
+		allConnected bool
+		lastStarted  time.Time
+		want         bool
+	}{
+		{"healthy client", true, true, now.Add(-30 * time.Second), false},
+		{"healthy client just before deadline", true, true, now.Add(-clientSeedProbeInterval + time.Nanosecond), false},
+		{"healthy client deadline", true, true, now.Add(-clientSeedProbeInterval), true},
+		{"missing connection", true, false, now, true},
+		{"first check", true, true, time.Time{}, true},
+		{"hybrid", false, true, now, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, periodicSeedRecoveryDue(tt.clientOnly, tt.allConnected, tt.lastStarted, now))
+		})
+	}
+}
+
+func TestReconnectChecksHealthyPeerOnlyOncePerRound(t *testing.T) {
+	id := peer.ID("healthy-seed")
+	checks := 0
+	reconnectPeers(context.Background(), []peer.AddrInfo{{ID: id}}, []time.Duration{0, 0},
+		func(peer.ID) bool { checks++; return true },
+		func(peer.ID) { t.Fatal("healthy peer must not clear backoff") },
+		func(context.Context, peer.AddrInfo) error { t.Error("healthy peer must not dial"); return nil },
+	)
+	require.Equal(t, 1, checks, "do not repeat an active probe just to check the round result")
+}
+
+func TestGroupPeerAddrsCombinesTransportAddresses(t *testing.T) {
+	id := peer.ID("peer-one")
+	tcp, err := multiaddr.NewMultiaddr("/ip4/127.0.0.1/tcp/4001")
+	require.NoError(t, err)
+	quic, err := multiaddr.NewMultiaddr("/ip4/127.0.0.1/udp/4001/quic-v1")
+	require.NoError(t, err)
+	grouped := groupPeerAddrs([]peer.AddrInfo{
+		{ID: id, Addrs: []multiaddr.Multiaddr{tcp}},
+		{ID: id, Addrs: []multiaddr.Multiaddr{quic, tcp}},
+	})
+	require.Len(t, grouped, 1)
+	require.Equal(t, id, grouped[0].ID)
+	require.Len(t, grouped[0].Addrs, 2)
+}
+
+func TestReconnectPeersPreservesHealthyPeerAndRetriesTransientFailure(t *testing.T) {
+	ctx := context.Background()
+	id := peer.ID("seed-peer")
+	seed := []peer.AddrInfo{{ID: id}}
+	connected := false
+	var clearCount atomic.Int32
+	var dialCount atomic.Int32
+
+	reconnectPeers(ctx, seed, []time.Duration{0, 0, 0},
+		func(peer.ID) bool { return connected },
+		func(peer.ID) { clearCount.Add(1) },
+		func(context.Context, peer.AddrInfo) error {
+			if dialCount.Add(1) == 1 {
+				return errors.New("temporary network unavailable")
+			}
+			connected = true
+			return nil
+		},
+	)
+	require.EqualValues(t, 2, dialCount.Load())
+	require.EqualValues(t, 2, clearCount.Load())
+
+	// A second resume sees a healthy peer and must leave it alone.
+	reconnectPeers(ctx, seed, []time.Duration{0},
+		func(peer.ID) bool { return connected },
+		func(peer.ID) { clearCount.Add(1) },
+		func(context.Context, peer.AddrInfo) error {
+			dialCount.Add(1)
+			return nil
+		},
+	)
+	require.EqualValues(t, 2, dialCount.Load())
+	require.EqualValues(t, 2, clearCount.Load())
+}
+
+func TestForegroundResumeCannotBeSwallowedByTransientPeriodicDial(t *testing.T) {
+	var coordinator resumeCoordinator
+	id := peer.ID("seed-peer")
+	seed := []peer.AddrInfo{{ID: id}}
+	var dialCount atomic.Int32
+	var foregroundRuns atomic.Int32
+	connected := false
+	started := make(chan struct{})
+	finished := make(chan struct{})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	require.True(t, coordinator.Start(ctx, func(ctx context.Context) {
+		reconnectPeers(ctx, seed, defaultResumeRetryDelays(),
+			func(peer.ID) bool { return connected }, nil,
+			func(context.Context, peer.AddrInfo) error {
+				if dialCount.Add(1) == 1 {
+					close(started)
+					return errors.New("transient startup dial failure")
+				}
+				connected = true
+				return nil
+			},
+		)
+		close(finished)
+	}))
+	<-started
+	require.False(t, coordinator.Start(ctx, func(context.Context) { foregroundRuns.Add(1) }), "foreground resume coalesces with active bounded retry job")
+	select {
+	case <-finished:
+	case <-ctx.Done():
+		t.Fatal("bounded retry job did not recover after a transient first dial")
+	}
+	require.EqualValues(t, 2, dialCount.Load())
+	require.True(t, connected)
+	require.Zero(t, foregroundRuns.Load())
+}
+
+func TestReconnectPeersDoesNotOverlapDialsForSamePeer(t *testing.T) {
+	id := peer.ID("seed-peer")
+	seed := []peer.AddrInfo{{ID: id}, {ID: id}}
+	var active atomic.Int32
+	var maxActive atomic.Int32
+	var calls atomic.Int32
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	reconnectPeers(ctx, seed, []time.Duration{0, 0},
+		func(peer.ID) bool { return calls.Load() >= 2 }, nil,
+		func(context.Context, peer.AddrInfo) error {
+			current := active.Add(1)
+			for previous := maxActive.Load(); current > previous && !maxActive.CompareAndSwap(previous, current); previous = maxActive.Load() {
+			}
+			calls.Add(1)
+			time.Sleep(10 * time.Millisecond)
+			active.Add(-1)
+			return errors.New("still unavailable")
+		},
+	)
+	require.EqualValues(t, 1, maxActive.Load(), "duplicate peer targets must be grouped before dialing")
+	require.EqualValues(t, 2, calls.Load(), "one peer should receive at most one dial per retry round")
+}
+
+func TestConcurrentResumeKeepsHealthyPeerConnected(t *testing.T) {
+	mn := mocknet.New()
+	t.Cleanup(func() { _ = mn.Close() })
+	first, err := mn.GenPeer()
+	require.NoError(t, err)
+	second, err := mn.GenPeer()
+	require.NoError(t, err)
+	second.SetStreamHandler(protocol.ID("/ipfs/ping/1.0.0"), func(stream network.Stream) {
+		_ = stream.Close()
+	})
+	_, err = mn.LinkPeers(first.ID(), second.ID())
+	require.NoError(t, err)
+	_, err = mn.ConnectPeers(first.ID(), second.ID())
+	require.NoError(t, err)
+
+	var coordinator resumeCoordinator
+	var healthChecks atomic.Int32
+	reconnect := func(ctx context.Context) {
+		if resumePeerHealthy(ctx, first, second.ID()) {
+			healthChecks.Add(1)
+		}
+	}
+	require.True(t, coordinator.Start(context.Background(), reconnect))
+	require.False(t, coordinator.Start(context.Background(), reconnect))
+	deadline := time.Now().Add(time.Second)
+	for healthChecks.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	require.EqualValues(t, 1, healthChecks.Load(), "duplicate resume should share one health check")
+	require.True(t, peerHasConnections(first.Network(), second.ID()), "healthy connection must not be closed")
+}
+
+func TestCanceledResumeProbePreservesExistingConnection(t *testing.T) {
+	mn := mocknet.New()
+	t.Cleanup(func() { _ = mn.Close() })
+	first, err := mn.GenPeer()
+	require.NoError(t, err)
+	second, err := mn.GenPeer()
+	require.NoError(t, err)
+	_, err = mn.LinkPeers(first.ID(), second.ID())
+	require.NoError(t, err)
+	_, err = mn.ConnectPeers(first.ID(), second.ID())
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.True(t, resumePeerHealthy(ctx, first, second.ID()))
+	require.True(t, peerHasConnections(first.Network(), second.ID()), "operation cancellation must not close a live peer")
+}
+
+func TestNetworkStatsIncludeConnectedPeerSnapshot(t *testing.T) {
+	mn := mocknet.New()
+	t.Cleanup(func() { _ = mn.Close() })
+	first, err := mn.GenPeer()
+	require.NoError(t, err)
+	second, err := mn.GenPeer()
+	require.NoError(t, err)
+	_, err = mn.LinkPeers(first.ID(), second.ID())
+	require.NoError(t, err)
+	_, err = mn.ConnectPeers(first.ID(), second.ID())
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runtime := nodeRuntime{host: first, ctx: ctx, clientOnly: true}
+	payload := networkStatsWithRuntime(`{"total_sent_bytes":9007199254740993}`, runtime)
+	var decoded struct {
+		TotalSentBytes json.Number `json:"total_sent_bytes"`
+		Connected      []string    `json:"connected_peer_ids"`
+		NodeRunning    bool        `json:"node_running"`
+		MailboxManaged bool        `json:"mailbox_polling_managed"`
+	}
+	decoder := json.NewDecoder(strings.NewReader(payload))
+	decoder.UseNumber()
+	require.NoError(t, decoder.Decode(&decoded))
+	require.Equal(t, json.Number("9007199254740993"), decoded.TotalSentBytes)
+	require.Equal(t, []string{second.ID().String()}, decoded.Connected)
+	require.True(t, decoded.NodeRunning)
+	require.True(t, decoded.MailboxManaged)
+
+	hybrid := runtime
+	hybrid.clientOnly = false
+	require.NoError(t, json.Unmarshal([]byte(networkStatsWithRuntime(`{}`, hybrid)), &decoded))
+	require.False(t, decoded.MailboxManaged, "hybrid nodes must retain the legacy polling owner")
+
+	cancel()
+	payload = networkStatsWithRuntime(`{}`, runtime)
+	require.NoError(t, json.Unmarshal([]byte(payload), &decoded))
+	require.False(t, decoded.NodeRunning)
+	require.False(t, decoded.MailboxManaged)
+}
