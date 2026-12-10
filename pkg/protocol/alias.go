@@ -440,6 +440,13 @@ func ReverseResolveAlias(ctx context.Context, h host.Host, peerID string) (strin
 					if err != nil || owner != peerID {
 						return
 					}
+					// Group aliases are registered under their creator's peer ID, so
+					// a relay can answer a reverse lookup with a group's alias. That
+					// is not the person's name: never return or cache it as such.
+					if isGroupAlias(resolveCtx, h, aliasName) {
+						logger.Debug().Str("peerID", peerID).Str("alias", aliasName).Msg("ReverseResolveAlias: ignoring group alias returned for a peer")
+						return
+					}
 					select {
 					case resChan <- aliasName:
 					default:
@@ -1073,4 +1080,25 @@ func closestAliasPeers(ctx context.Context, h host.Host, coordinate string) []pe
 		}
 	}
 	return h.Network().Peers()
+}
+
+// groupAliasLookupTimeout bounds the network check for group metadata.
+const groupAliasLookupTimeout = 3 * time.Second
+
+// isGroupAlias reports whether alias names a group (known locally, or found
+// as group metadata on the network) rather than a person.
+func isGroupAlias(ctx context.Context, h host.Host, alias string) bool {
+	if !strings.HasPrefix(alias, "@") {
+		alias = "@" + alias
+	}
+	if _, err := corestore.LoadGroupMetadata(alias); err == nil {
+		return true
+	}
+	if h == nil {
+		return false
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, groupAliasLookupTimeout)
+	defer cancel()
+	_, err := ResolveGroupMetadata(lookupCtx, h, alias)
+	return err == nil
 }
