@@ -15,7 +15,9 @@ func TestMailboxPaginationBypassesRetainedFailuresAndCyclesForRetry(t *testing.T
 	ctx, relay, client := mailboxFixture(t)
 	coord := protocol.GetMailboxCoordinate(client.ID())
 	for i := 1; i <= 200; i++ {
-		require.NoError(t, store.SaveMailboxMessage(fmt.Sprintf("failed-%03d", i), coord, "bad-key", "unprocessable"))
+		// Spread over senders: one sender may hold at most
+		// store.MaxMailboxMessagesPerSender rows in a mailbox.
+		require.NoError(t, store.SaveMailboxMessage(fmt.Sprintf("failed-%03d", i), coord, fmt.Sprintf("bad-key-%d", i%4), "unprocessable"))
 	}
 	require.NoError(t, store.SaveMailboxMessage("valid-201", coord, "sender-key", "valid-payload"))
 

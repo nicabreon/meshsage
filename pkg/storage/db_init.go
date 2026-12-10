@@ -295,6 +295,9 @@ func InitDatabase(dbPath string) error {
 			return fmt.Errorf("failed to migrate session metadata: %w", err)
 		}
 	}
+	if err := EnsureColumn("prekeys", "used_at", "DATETIME"); err != nil {
+		return err
+	}
 	if err := EnsureColumn("prekeys", "public_consumed", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return fmt.Errorf("failed to migrate prekey consumption state: %w", err)
 	}

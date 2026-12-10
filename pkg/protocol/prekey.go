@@ -541,6 +541,14 @@ func checkAndRefillPreKeys(ctx context.Context, h host.Host, relayID peer.ID, pr
 		return false, fmt.Errorf("invalid prekey count response")
 	}
 
+	// Drop our own pre-keys that are long used (after the mailbox window, so
+	// replays of the same X3DH still decrypt) or long unused.
+	if n, err := corestore.PruneOwnPreKeys(h.ID().String(), OwnPreKeyUsedRetention, OwnPreKeyUnusedRetention); err != nil {
+		logger.Warn().Err(err).Msg("Pre-key pruning failed")
+	} else if n > 0 {
+		logger.Info().Int64("deleted", n).Msg("Pruned old local pre-keys")
+	}
+
 	localCount := corestore.GetPreKeyCount(h.ID().String())
 	// Only refill if relay stock or local stock is low — never wipe existing keys on startup
 	if localCount >= 10 && count >= 10 {
@@ -610,3 +618,12 @@ func checkAndRefillPreKeys(ctx context.Context, h host.Host, relayID peer.ID, pr
 	}
 	return err == nil, err
 }
+
+const (
+	// OwnPreKeyUsedRetention keeps a used pre-key's private half for longer
+	// than mailbox expiry (7 days) so duplicate X3DH deliveries still decrypt.
+	OwnPreKeyUsedRetention = 8 * 24 * time.Hour
+	// OwnPreKeyUnusedRetention bounds keys a relay never handed out. A very
+	// late use falls back to the existing REQUEST_X3DH recovery.
+	OwnPreKeyUnusedRetention = 180 * 24 * time.Hour
+)

@@ -12,7 +12,9 @@ import (
 // record (the message row), and an optional advanced sender key atomically.
 // inserted is false when this message was already committed, so callers can
 // skip duplicate UI delivery after a restart.
-func SaveReceivedGroupMessage(senderID, groupID, content, msgID, msgHash, msgType, status string, timestampUnixNs int64, nextSenderKey []byte) (inserted bool, err error) {
+// skippedKeys are chain keys stepped over by look-ahead decryption; they are
+// added to the sender's key history (not made active) in the same transaction.
+func SaveReceivedGroupMessage(senderID, groupID, content, msgID, msgHash, msgType, status string, timestampUnixNs int64, nextSenderKey []byte, skippedKeys ...[]byte) (inserted bool, err error) {
 	if DB == nil {
 		return false, fmt.Errorf("database not initialized")
 	}
@@ -48,6 +50,11 @@ func SaveReceivedGroupMessage(senderID, groupID, content, msgID, msgHash, msgTyp
 	if rows == 0 {
 		return false, nil
 	}
+	for _, k := range skippedKeys {
+		if err := addGroupSenderKeyHistoryTx(tx, groupID, senderID, k); err != nil {
+			return false, err
+		}
+	}
 	if len(nextSenderKey) != 0 {
 		if err := saveGroupSenderKeyTx(tx, groupID, senderID, nextSenderKey); err != nil {
 			return false, err
@@ -68,6 +75,19 @@ func saveGroupSenderKeyTx(tx *sql.Tx, groupID, senderID string, key []byte) erro
 		return err
 	}
 	if _, err := tx.Exec(`INSERT OR REPLACE INTO group_sender_keys (group_id, sender_id, sender_key) VALUES (?, ?, ?)`, groupID, senderID, storedKey); err != nil {
+		return err
+	}
+	return addGroupSenderKeyHistoryTx(tx, groupID, senderID, key)
+}
+
+// addGroupSenderKeyHistoryTx appends key to the sender's bounded key history
+// (deduplicated, newest 20 kept) without changing the active key.
+func addGroupSenderKeyHistoryTx(tx *sql.Tx, groupID, senderID string, key []byte) error {
+	if len(key) != 32 {
+		return fmt.Errorf("invalid group sender key length")
+	}
+	storedKey, err := EncryptColumn(base64.StdEncoding.EncodeToString(key))
+	if err != nil {
 		return err
 	}
 	rows, err := tx.Query(`SELECT sender_key FROM group_sender_key_history WHERE group_id = ? AND sender_id = ?`, groupID, senderID)

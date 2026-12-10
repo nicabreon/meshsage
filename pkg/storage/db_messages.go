@@ -129,8 +129,12 @@ func UpdateMessageStatus(refID string, status string) error {
 	if DB == nil {
 		return fmt.Errorf("database not initialized")
 	}
-	query := `UPDATE messages SET status = ? WHERE msg_id = ? OR msg_hash = ?`
-	_, err := DB.Exec(query, status, refID, refID)
+	// Receipts can arrive out of order (a late "delivered" after "read"):
+	// never move a message back to a weaker status.
+	query := `UPDATE messages SET status = ? WHERE (msg_id = ? OR msg_hash = ?) AND NOT (
+		(status = 'read' AND ? IN ('delivered', 'sent', 'sending', 'failed')) OR
+		(status = 'delivered' AND ? IN ('sent', 'sending', 'failed')))`
+	_, err := DB.Exec(query, status, refID, refID, status, status)
 	if err != nil {
 		return fmt.Errorf("failed to update message status: %w", err)
 	}

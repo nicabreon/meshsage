@@ -208,7 +208,31 @@ func SendMessage(ctx context.Context, h host.Host, priv crypto.PrivKey, target p
 	return msgID, sendSecureEnvelope(ctx, h, priv, target, env)
 }
 
+// errX3DHCooldown means another X3DH initiation to the same peer started less
+// than x3dhInitiateInterval ago (usually still in flight).
+var errX3DHCooldown = errors.New("X3DH handshake cooldown active")
+
+// x3dhCooldownMaxWait bounds how long a send waits for a concurrent handshake.
+const x3dhCooldownMaxWait = 15 * time.Second
+
+// PrepareSecureEnvelope encrypts jsonPayload for targetID, running X3DH when
+// there is no session yet. A second message sent while the first handshake to
+// a new contact is still running used to fail at once with a cooldown error;
+// it now waits for that handshake (or for the cooldown to expire and retries).
 func PrepareSecureEnvelope(ctx context.Context, h host.Host, priv crypto.PrivKey, targetID peer.ID, jsonPayload []byte) (string, error) {
+	deadline := time.Now().Add(x3dhCooldownMaxWait)
+	for {
+		env, err := prepareSecureEnvelopeOnce(ctx, h, priv, targetID, jsonPayload)
+		if !errors.Is(err, errX3DHCooldown) || time.Now().After(deadline) {
+			return env, err
+		}
+		if !waitForContext(ctx, 250*time.Millisecond) {
+			return "", ctx.Err()
+		}
+	}
+}
+
+func prepareSecureEnvelopeOnce(ctx context.Context, h host.Host, priv crypto.PrivKey, targetID peer.ID, jsonPayload []byte) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -268,7 +292,7 @@ func PrepareSecureEnvelope(ctx context.Context, h host.Host, priv crypto.PrivKey
 		if lastTime, ok := lastVal.(time.Time); ok && now.Sub(lastTime) < x3dhInitiateInterval {
 			logger.Debug().Str("target", targetID.String()).Msg("X3DH handshake skipped (cooldown active to prevent spam)")
 			sessionMu.Unlock()
-			return "", fmt.Errorf("X3DH handshake cooldown active")
+			return "", errX3DHCooldown
 		}
 	}
 	x3dhInitiateCooldown.Store(targetID.String(), now)

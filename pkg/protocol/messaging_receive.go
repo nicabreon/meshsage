@@ -320,6 +320,9 @@ func ProcessSecureEnvelope(ctx context.Context, h host.Host, senderID peer.ID, e
 			pushDecryptionErrorToUI(h, senderID, "Receiver's pre-key not found in local DB (expired or rotated)")
 			return
 		}
+		if err := corestore.MarkPreKeyUsed(keyID); err != nil {
+			logger.Warn().Err(err).Str("keyID", keyID).Msg("X3DH: failed to mark pre-key as used")
+		}
 		privKeyBytes, _ := base64.StdEncoding.DecodeString(privKeyB64)
 		ePubBytes, _ := base64.StdEncoding.DecodeString(ePubB64)
 		logger.Debug().Msg("Deriving shared secret from receiver's Pre-Key...")

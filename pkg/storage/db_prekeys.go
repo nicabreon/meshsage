@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 )
 
 const savePreKeyQuery = `INSERT INTO prekeys (owner_id, key_id, public_key, private_key, signature)
@@ -207,4 +208,35 @@ func LoadPreKeyOwnerPublicKey(ownerID string) (string, error) {
 	var publicKey string
 	err := DB.QueryRow("SELECT public_key FROM prekey_owners WHERE owner_id = ?", ownerID).Scan(&publicKey)
 	return publicKey, err
+}
+
+// MarkPreKeyUsed records the first time one of our pre-keys completed an X3DH
+// handshake. The private half is kept for a while after that, because the
+// same X3DH message can arrive again from other relays' mailboxes.
+func MarkPreKeyUsed(keyID string) error {
+	if DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	_, err := DB.Exec(`UPDATE prekeys SET used_at = COALESCE(used_at, CURRENT_TIMESTAMP) WHERE key_id = ?`, keyID)
+	return err
+}
+
+// PruneOwnPreKeys deletes our own pre-keys (private halves) that were used
+// more than usedRetention ago, or were never used and are older than
+// unusedRetention. Before this, every private pre-key ever generated stayed
+// in the database forever. It returns how many keys were deleted.
+func PruneOwnPreKeys(ownerID string, usedRetention, unusedRetention time.Duration) (int64, error) {
+	if DB == nil {
+		return 0, fmt.Errorf("database not initialized")
+	}
+	usedCutoff := time.Now().Add(-usedRetention).UTC().Format("2006-01-02 15:04:05")
+	unusedCutoff := time.Now().Add(-unusedRetention).UTC().Format("2006-01-02 15:04:05")
+	res, err := DB.Exec(`DELETE FROM prekeys WHERE owner_id = ?
+		AND private_key IS NOT NULL AND private_key != ''
+		AND ((used_at IS NOT NULL AND used_at < ?) OR (used_at IS NULL AND created_at < ?))`,
+		ownerID, usedCutoff, unusedCutoff)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }

@@ -549,14 +549,24 @@ func sendGroupKeyRequest(ctx context.Context, h host.Host, groupID string) {
 
 // decryptGroupMsg handles key ratchet (backward history and forward look-ahead) to decrypt secure group messages.
 func decryptGroupMsg(meta corestore.GroupMetadata, gMsg GroupMessage) (string, []byte, error) {
+	plaintext, next, _, err := decryptGroupMsgWithSkipped(meta, gMsg)
+	return plaintext, next, err
+}
+
+// decryptGroupMsgWithSkipped is decryptGroupMsg that also returns the chain
+// keys the forward look-ahead stepped over. Those belong to messages that have
+// not arrived yet (out-of-order delivery via gossip/mailbox fan-out); they must
+// be kept in the key history or those messages can never be decrypted.
+func decryptGroupMsgWithSkipped(meta corestore.GroupMetadata, gMsg GroupMessage) (string, []byte, [][]byte, error) {
 	if meta.GroupType != "SECURE" {
-		return gMsg.Payload, nil, nil
+		return gMsg.Payload, nil, nil, nil
 	}
 
 	senderKey, err := corestore.GetGroupSenderKey(meta.GroupID, gMsg.SenderID)
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
+	var skipped [][]byte
 
 	decrypted := false
 	var plaintext string
@@ -585,7 +595,9 @@ func decryptGroupMsg(meta corestore.GroupMetadata, gMsg GroupMessage) (string, [
 		// 3. Try forward check: look-ahead ratcheting
 		if !decrypted {
 			tempKey := senderKey
+			var passed [][]byte
 			for step := 1; step <= 10; step++ {
+				passed = append(passed, tempKey)
 				hKDF := hmac.New(sha256.New, tempKey)
 				hKDF.Write([]byte("GROUP_RATCHET"))
 				tempKey = hKDF.Sum(nil)
@@ -598,6 +610,9 @@ func decryptGroupMsg(meta corestore.GroupMetadata, gMsg GroupMessage) (string, [
 					hKDF2 := hmac.New(sha256.New, tempKey)
 					hKDF2.Write([]byte("GROUP_RATCHET"))
 					nextSenderKey = hKDF2.Sum(nil)
+					// passed[0] is the current active key (already in history);
+					// the rest are keys of messages still in flight.
+					skipped = passed[1:]
 					break
 				}
 			}
@@ -605,9 +620,9 @@ func decryptGroupMsg(meta corestore.GroupMetadata, gMsg GroupMessage) (string, [
 	}
 
 	if !decrypted {
-		return "", nil, fmt.Errorf("decryption failed (Key mismatch)")
+		return "", nil, nil, fmt.Errorf("decryption failed (Key mismatch)")
 	}
-	return plaintext, nextSenderKey, nil
+	return plaintext, nextSenderKey, skipped, nil
 }
 
 // decryptAndDispatchGroupMsg handles decryption + callback for a single group message.
@@ -675,7 +690,7 @@ func dispatchGroupMessage(ctx context.Context, session *GroupSession, groupID st
 	if duplicate {
 		return true
 	}
-	plaintext, nextSenderKey, err := decryptGroupMsg(meta, gMsg)
+	plaintext, nextSenderKey, skippedKeys, err := decryptGroupMsgWithSkipped(meta, gMsg)
 	if err != nil {
 		if meta.GroupType == "SECURE" {
 			bufferPendingMessage(groupID, gMsg.SenderID, pendingGroupMsg{receivedAt: time.Now(), gMsg: gMsg, ctx: ctx, session: session, groupID: groupID})
@@ -691,7 +706,7 @@ func dispatchGroupMessage(ctx context.Context, session *GroupSession, groupID st
 	if msgHash == "" {
 		msgHash = dedup
 	}
-	inserted, err := corestore.SaveReceivedGroupMessage(gMsg.SenderID, groupID, plaintext, msgID, msgHash, "group", "unread", 0, nextSenderKey)
+	inserted, err := corestore.SaveReceivedGroupMessage(gMsg.SenderID, groupID, plaintext, msgID, msgHash, "group", "unread", 0, nextSenderKey, skippedKeys...)
 	if err != nil {
 		return false
 	}

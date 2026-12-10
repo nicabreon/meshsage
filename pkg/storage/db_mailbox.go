@@ -22,6 +22,12 @@ type MailboxMessage struct {
 // cap is enforced inside SaveMailboxMessage so every write path is bounded.
 const MaxMailboxMessagesPerCoord = 500
 
+// MaxMailboxMessagesPerSender bounds how many messages one sender may hold in
+// one recipient's mailbox. Without it a single sender could fill the whole
+// coordinate quota and, because eviction was oldest-first, push out every
+// other sender's real messages.
+const MaxMailboxMessagesPerSender = 100
+
 // SaveMailboxMessage stores an encrypted offline message for a recipient.
 // The per-coordinate quota is enforced here so EVERY write path (relay STORE,
 // client-side fallback stores, cluster replication) is capped — previously
@@ -33,6 +39,9 @@ func SaveMailboxMessage(msgHash, recipientID, senderPubkey, payload string) erro
 	}
 	query := `INSERT OR IGNORE INTO mailbox (msg_hash, recipient_id, sender_pubkey, payload) VALUES (?, ?, ?, ?)`
 	if _, err := DB.Exec(query, msgHash, recipientID, senderPubkey, payload); err != nil {
+		return err
+	}
+	if err := enforceMailboxSenderQuota(recipientID, senderPubkey, MaxMailboxMessagesPerSender); err != nil {
 		return err
 	}
 	return EnforceMailboxCoordQuota(recipientID, MaxMailboxMessagesPerCoord)
@@ -142,22 +151,52 @@ func EvictOldestMessages(targetUsage int64) error {
 	return nil
 }
 
-// EnforceMailboxCoordQuota keeps at most keep messages in one mailbox
-// coordinate, deleting the oldest rows first. Without this cap a coordinated
-// sender set can pin unlimited rows (and relay disk) on any victim's
-// coordinate, because STORE authorization only proves the sender's identity,
-// not the recipient's consent.
-func EnforceMailboxCoordQuota(recipientID string, keep int) error {
+// enforceMailboxSenderQuota keeps at most keep messages from one sender in one
+// recipient's mailbox, dropping that sender's oldest rows first.
+func enforceMailboxSenderQuota(recipientID, senderPubkey string, keep int) error {
 	if DB == nil || keep <= 0 {
 		return nil
 	}
 	_, err := DB.Exec(`DELETE FROM mailbox WHERE rowid IN (
 		SELECT rowid FROM mailbox
-		WHERE recipient_id = ?
+		WHERE recipient_id = ? AND sender_pubkey = ?
 		ORDER BY timestamp ASC, rowid ASC
-		LIMIT MAX((SELECT COUNT(*) FROM mailbox WHERE recipient_id = ?) - ?, 0)
-	)`, recipientID, recipientID, keep)
+		LIMIT MAX((SELECT COUNT(*) FROM mailbox WHERE recipient_id = ? AND sender_pubkey = ?) - ?, 0)
+	)`, recipientID, senderPubkey, recipientID, senderPubkey, keep)
 	return err
+}
+
+// EnforceMailboxCoordQuota keeps at most keep messages in one mailbox
+// coordinate. STORE authorization only proves the sender's identity, not the
+// recipient's consent, so the coordinate must be bounded. When it is over the
+// cap, the oldest message of the sender holding the MOST messages is evicted
+// (fair share), so a flood from one or a few senders displaces their own
+// messages instead of other people's.
+func EnforceMailboxCoordQuota(recipientID string, keep int) error {
+	if DB == nil || keep <= 0 {
+		return nil
+	}
+	var count int
+	if err := DB.QueryRow(`SELECT COUNT(*) FROM mailbox WHERE recipient_id = ?`, recipientID).Scan(&count); err != nil {
+		return err
+	}
+	for ; count > keep; count-- {
+		res, err := DB.Exec(`DELETE FROM mailbox WHERE rowid = (
+			SELECT rowid FROM mailbox
+			WHERE recipient_id = ? AND sender_pubkey = (
+				SELECT sender_pubkey FROM mailbox WHERE recipient_id = ?
+				GROUP BY sender_pubkey ORDER BY COUNT(*) DESC, MIN(rowid) ASC LIMIT 1
+			)
+			ORDER BY timestamp ASC, rowid ASC LIMIT 1
+		)`, recipientID, recipientID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			break
+		}
+	}
+	return nil
 }
 
 // CleanupExpiredMessages removes messages from the mailbox that have passed their expires_at time.
