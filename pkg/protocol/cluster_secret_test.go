@@ -65,7 +65,7 @@ func TestLoadClusterSecretFileRejectsInvalidInputs(t *testing.T) {
 		{name: "repeated_key", content: strings.Repeat("a", 64)},
 		{name: "world_readable", content: strings.Repeat("12", 32), mode: 0644},
 	}
-	for _, period := range []int{2, 4, 8, 16} {
+	for _, period := range []int{2, 3, 4, 8, 16} {
 		key := make([]byte, clusterSecretSize)
 		for i := range key {
 			key[i] = byte(i%period + 1)

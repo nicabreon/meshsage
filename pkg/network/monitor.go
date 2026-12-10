@@ -3,6 +3,7 @@ package network
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/host"
@@ -12,11 +13,13 @@ import (
 )
 
 var (
-	// IsClientOnly is a manual override set by the user
-	IsClientOnly bool = false
+	// isClientOnlyFlag backs IsClientOnly. It is read from many goroutines
+	// (connection gater, DHT, mailbox, replication) while the monitor updates
+	// it, so a plain bool would be a data race.
+	isClientOnlyFlag atomic.Bool
 
-	// ForceClientOnly prevents the network monitor from auto-promoting the node to Hybrid
-	ForceClientOnly bool = false
+	// forceClientOnlyFlag backs ForceClientOnly (operator override).
+	forceClientOnlyFlag atomic.Bool
 
 	// IsNetworkWeak is automatically determined by the monitor
 	IsNetworkWeak bool = false
@@ -28,8 +31,21 @@ var (
 	IsDedicated bool = false
 )
 
+// IsClientOnly reports whether the node currently runs in client-only mode.
+func IsClientOnly() bool { return isClientOnlyFlag.Load() }
+
+// SetIsClientOnly updates the client-only mode flag.
+func SetIsClientOnly(v bool) { isClientOnlyFlag.Store(v) }
+
+// ForceClientOnly reports whether the operator forced client-only mode,
+// preventing the monitor from auto-promoting the node back to hybrid.
+func ForceClientOnly() bool { return forceClientOnlyFlag.Load() }
+
+// SetForceClientOnly updates the forced client-only flag.
+func SetForceClientOnly(v bool) { forceClientOnlyFlag.Store(v) }
+
 func StartNetworkMonitor(ctx context.Context, h host.Host) {
-	if ForceClientOnly {
+	if ForceClientOnly() {
 		logger.Debug().Msg("Network quality monitor disabled for forced client-only mode")
 		return
 	}
@@ -69,11 +85,11 @@ func updateRelayMode(avgLatency time.Duration) {
 	if IsDedicated {
 		return
 	}
-	if avgLatency > MaxLatencyThreshold && !IsClientOnly {
-		IsClientOnly = true
+	if avgLatency > MaxLatencyThreshold && !IsClientOnly() {
+		SetIsClientOnly(true)
 		logger.Warn().Dur("avg_rtt", avgLatency).Msg("Network quality degraded. Switching to Client-Only mode")
-	} else if avgLatency < MaxLatencyThreshold/5*2 && IsClientOnly && !ForceClientOnly {
-		IsClientOnly = false
+	} else if avgLatency < MaxLatencyThreshold/5*2 && IsClientOnly() && !ForceClientOnly() {
+		SetIsClientOnly(false)
 		logger.Info().Dur("avg_rtt", avgLatency).Msg("Network quality improved. Enabling Hybrid Mesh features")
 	}
 }
@@ -114,7 +130,7 @@ func RunDetailedPeerMonitor(ctx context.Context, h host.Host, relaySource chan<-
 			selfRole := "Hybrid"
 			if IsDedicated {
 				selfRole = "Dedicated Relay"
-			} else if IsClientOnly {
+			} else if IsClientOnly() {
 				selfRole = "Client Only"
 			}
 
@@ -199,5 +215,5 @@ func RunDetailedPeerMonitor(ctx context.Context, h host.Host, relaySource chan<-
 }
 
 func ShouldActAsRelay() bool {
-	return !IsClientOnly && !IsNetworkWeak
+	return !IsClientOnly() && !IsNetworkWeak
 }

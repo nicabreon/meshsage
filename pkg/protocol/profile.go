@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -145,23 +146,32 @@ func handleProfileStream(h host.Host, s network.Stream) {
 				return
 			}
 
-			// 4. Load existing cached profile to check timestamp (prevent old profile replay)
-			existingName, existingCID, existingKey, _, err := corestore.GetPeerProfile(targetPeerID)
-			if err == nil && existingCID != "" {
-				// We don't save timestamps, but we can verify if the new payload updates the record
-				// In this desentralisasi model, we insert or replace. To be safe, we allow updating.
-				_ = existingName
+			// 4. Validate the signed publish timestamp (unix seconds) and keep
+			// it as the ordering key: previously the timestamp was verified but
+			// never compared, so replayed or out-of-order publishes overwrote
+			// newer profiles.
+			publishTS, tsErr := strconv.ParseInt(timestampStr, 10, 64)
+			if tsErr != nil || publishTS < 1577836800 || publishTS > time.Now().Add(5*time.Minute).Unix() {
+				logger.Warn().Str("peerID", targetPeerID).Str("timestamp", timestampStr).Msg("PROFILE SERVICE: publish timestamp out of plausible range")
+				s.Write([]byte("ERROR_INVALID_TIMESTAMP\n"))
+				return
 			}
 
 			// 5. Store in local profile registry cache (avatar_key is empty/hidden on public DHT publishes!)
-			err = corestore.SavePeerProfile(targetPeerID, displayName, avatarCID, existingKey, "")
+			// Strictly older publishes are no-ops; same-second replays are
+			// idempotent (they re-apply identical data) and still answer OK so
+			// the publisher does not retry forever.
+			applied, err := corestore.SavePeerProfilePublish(targetPeerID, displayName, avatarCID, publishTS)
 			if err != nil {
 				logger.Error().Err(err).Msg("PROFILE SERVICE: Failed to save profile to database")
 				s.Write([]byte("ERROR_DB\n"))
 				return
 			}
-
-			logger.Info().Str("peerID", targetPeerID).Str("displayName", displayName).Msg("PROFILE SERVICE: Stored/Cached peer profile")
+			if !applied {
+				logger.Debug().Str("peerID", targetPeerID).Int64("ts", publishTS).Msg("PROFILE SERVICE: stale publish ignored (replay or out-of-order)")
+			} else {
+				logger.Info().Str("peerID", targetPeerID).Str("displayName", displayName).Msg("PROFILE SERVICE: Stored/Cached peer profile")
+			}
 			s.Write([]byte("OK\n"))
 		}
 
@@ -452,67 +462,83 @@ func resolveProfile(ctx context.Context, h host.Host, targetPeerID string, force
 // embedded in the queried peer ID, and requires the response to name that same
 // peer. Relays may return FOUND_UNVERIFIED, but those records are not suitable
 // for updating client metadata.
-func verifySignedProfileResponse(targetPeerID, response string) (name, avatarCID string, ok bool) {
+func verifySignedProfileResponse(targetPeerID, response string) (name, avatarCID string, publishTS int64, ok bool) {
 	if !strings.HasPrefix(response, "FOUND ") {
-		return "", "", false
+		return "", "", 0, false
 	}
 	remainder := strings.TrimPrefix(response, "FOUND ")
 	peerSeparator := strings.IndexByte(remainder, ' ')
 	if peerSeparator <= 0 {
-		return "", "", false
+		return "", "", 0, false
 	}
 	responsePeerString := remainder[:peerSeparator]
 	fields := remainder[peerSeparator+1:]
 	signatureSeparator := strings.LastIndexByte(fields, ' ')
 	if signatureSeparator <= 0 || signatureSeparator == len(fields)-1 {
-		return "", "", false
+		return "", "", 0, false
 	}
 	timestampSeparator := strings.LastIndexByte(fields[:signatureSeparator], ' ')
 	if timestampSeparator <= 0 {
-		return "", "", false
+		return "", "", 0, false
 	}
 	cidSeparator := strings.LastIndexByte(fields[:timestampSeparator], ' ')
 	if cidSeparator <= 0 {
-		return "", "", false
+		return "", "", 0, false
 	}
 	name = fields[:cidSeparator]
 	avatarCID = fields[cidSeparator+1 : timestampSeparator]
 	timestamp := fields[timestampSeparator+1 : signatureSeparator]
 	signature := fields[signatureSeparator+1:]
 	if name == "" || timestamp == "" || signature == "" {
-		return "", "", false
+		return "", "", 0, false
+	}
+	// The signed timestamp doubles as the replay-ordering key: it must parse
+	// and fall in a plausible range before the signature is even checked.
+	publishTS, tsErr := strconv.ParseInt(timestamp, 10, 64)
+	if tsErr != nil || publishTS < 1577836800 || publishTS > time.Now().Add(5*time.Minute).Unix() {
+		return "", "", 0, false
 	}
 	targetPeer, err := peer.Decode(targetPeerID)
 	if err != nil {
-		return "", "", false
+		return "", "", 0, false
 	}
 	responsePeer, err := peer.Decode(responsePeerString)
 	if err != nil || responsePeer != targetPeer {
-		return "", "", false
+		return "", "", 0, false
 	}
 	pubKey, err := targetPeer.ExtractPublicKey()
 	if err != nil || pubKey == nil {
-		return "", "", false
+		return "", "", 0, false
 	}
 	sigBytes, err := base64.StdEncoding.DecodeString(signature)
 	if err != nil {
-		return "", "", false
+		return "", "", 0, false
 	}
 	dataToVerify := []byte(responsePeerString + name + avatarCID + timestamp)
 	valid, err := pubKey.Verify(dataToVerify, sigBytes)
 	if err != nil || !valid {
-		return "", "", false
+		return "", "", 0, false
 	}
-	return name, avatarCID, true
+	return name, avatarCID, publishTS, true
 }
 
 func cacheVerifiedProfileResponse(targetPeerID, response string) (name, avatarCID string, ok bool) {
-	name, avatarCID, ok = verifySignedProfileResponse(targetPeerID, response)
+	var publishTS int64
+	name, avatarCID, publishTS, ok = verifySignedProfileResponse(targetPeerID, response)
 	if !ok {
 		return "", "", false
 	}
-	if err := corestore.SavePeerProfile(targetPeerID, name, avatarCID, "", ""); err != nil {
+	// Gate on the signed publish timestamp: a replayed old FETCH response must
+	// never overwrite a newer profile, and caching must not reset
+	// profile_store.publish_ts to 0 (which silently disabled replay
+	// protection). Stale responses are ignored, not applied.
+	applied, err := corestore.SavePeerProfilePublish(targetPeerID, name, avatarCID, publishTS)
+	if err != nil {
 		logger.Warn().Err(err).Str("peerID", targetPeerID).Msg("PROFILE: Failed to cache verified profile")
+		return "", "", false
+	}
+	if !applied {
+		logger.Debug().Str("peerID", targetPeerID).Int64("ts", publishTS).Msg("PROFILE: stale signed FETCH response ignored")
 		return "", "", false
 	}
 	return name, avatarCID, true

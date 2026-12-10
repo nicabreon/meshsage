@@ -39,7 +39,10 @@ func TestBlockchainCommitmentMigrationPreservesLegacyRows(t *testing.T) {
 	require.Equal(t, `[{"alias":"@legacy"}]`, body)
 	var version int
 	require.NoError(t, DB.QueryRow(`PRAGMA user_version`).Scan(&version))
-	require.Equal(t, 4, version)
+	// v4 adds the transactions_hash column for commitments; v5 adds
+	// profile_store.publish_ts. Both run unconditionally, so a legacy v3
+	// database ends at version 5.
+	require.Equal(t, 5, version)
 	var publicConsumed int
 	require.NoError(t, DB.QueryRow(`SELECT public_consumed FROM prekeys WHERE key_id = 'legacy-prekey'`).Scan(&publicConsumed))
 	require.Zero(t, publicConsumed, "old prekeys remain available after the additive consumption migration")

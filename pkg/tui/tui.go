@@ -175,9 +175,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				val := strings.TrimSpace(m.input.Value())
 				if val != "" {
 					if strings.HasPrefix(val, "/") {
-						m.chats = append(m.chats, fmt.Sprintf("\033[33mExecuting command: %s\033[0m\n", val))
+						m.chats = appendTUILine(m.chats, fmt.Sprintf("\033[33mExecuting command: %s\033[0m\n", val))
 					} else {
-						m.chats = append(m.chats, fmt.Sprintf("\033[34mYou:\033[0m %s\n", val))
+						m.chats = appendTUILine(m.chats, fmt.Sprintf("\033[34mYou:\033[0m %s\n", val))
 					}
 					m.chatViewport.SetContent(strings.Join(m.chats, ""))
 					m.chatViewport.GotoBottom()
@@ -196,12 +196,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case logMsg:
-		m.logs = append(m.logs, string(msg))
+		m.logs = appendTUILine(m.logs, string(msg))
 		m.logViewport.SetContent(strings.Join(m.logs, ""))
 		m.logViewport.GotoBottom()
 
 	case chatMsg:
-		m.chats = append(m.chats, string(msg))
+		m.chats = appendTUILine(m.chats, string(msg))
 		m.chatViewport.SetContent(strings.Join(m.chats, ""))
 		m.chatViewport.GotoBottom()
 
@@ -324,21 +324,41 @@ func showStatus(msg string, duration ...time.Duration) {
 	statusExpires = time.Now().Add(dur)
 }
 
+// maxTUIHistory bounds how many log/chat lines the TUI keeps in memory. The
+// viewport content is rebuilt from these slices on every message, so an
+// unbounded slice means unbounded memory and quadratic re-joins on a
+// long-running relay.
+const maxTUIHistory = 500
+
+// appendTUILine appends a line while trimming the oldest entries past the cap.
+func appendTUILine(history []string, line string) []string {
+	history = append(history, line)
+	if len(history) > maxTUIHistory {
+		history = history[len(history)-maxTUIHistory:]
+	}
+	return history
+}
+
 // StartTUI initializes and runs the split-pane terminal user interface
 func StartTUI(ctx context.Context, h host.Host, processCmd func(string)) {
 	m := initialModel(ctx, h, processCmd)
 	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion())
 
 	logger.SetOutputTUI(&logWriter{program: p})
-	logger.DisplayWriter = &chatWriter{program: p}
+	logger.SetDisplayWriter(&chatWriter{program: p})
 
-	// Status Updater Loop
+	// Status Updater Loop. done is closed once p.Run() returns so the loop
+	// cannot outlive the program and keep ticking at a dead message queue.
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
 		ticker := time.NewTicker(1 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
+				return
+			case <-done:
 				return
 			case <-ticker.C:
 				statusMu.Lock()
@@ -354,7 +374,7 @@ func StartTUI(ctx context.Context, h host.Host, processCmd func(string)) {
 					role := "Standard Node"
 					if network.IsDedicated {
 						role = "Dedicated Relay"
-					} else if network.IsClientOnly {
+					} else if network.IsClientOnly() {
 						role = "Client Node"
 					}
 

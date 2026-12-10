@@ -183,7 +183,9 @@ func (s *Server) handle(stream network.Stream) {
 	remote := stream.Conn().RemotePeer()
 	reader := bufio.NewReader(io.LimitReader(stream, maxMessageBytes+1))
 	line, err := reader.ReadBytes('\n')
-	if err != nil || len(line) > maxMessageBytes {
+	// The limit is maxMessageBytes+1 so a full-size payload plus its trailing
+	// newline is readable; accept the same boundary here.
+	if err != nil || len(line) > maxMessageBytes+1 {
 		stream.Reset()
 		return
 	}
@@ -330,7 +332,9 @@ func peerDigest(id peer.ID) string {
 // ValidateCredentials prevents an authenticated but misconfigured relay from
 // directing clients to an unpinned TURN host or returning malformed credentials.
 func ValidateCredentials(c Credentials, now time.Time) error {
-	if len(c.URLs) == 0 || len(c.URLs) > 4 || c.Username == "" || len(c.Credential) > 128 || c.ExpiresAt <= now.Unix() || c.ExpiresAt > now.Add(credentialTTL+time.Minute).Unix() {
+	// Tolerate up to 5 minutes of clock skew between the relay that issued the
+	// credentials and the peer validating them.
+	if len(c.URLs) == 0 || len(c.URLs) > 4 || c.Username == "" || len(c.Credential) > 128 || c.ExpiresAt <= now.Unix() || c.ExpiresAt > now.Add(credentialTTL+5*time.Minute).Unix() {
 		return errors.New("invalid TURN credentials")
 	}
 	parts := strings.SplitN(c.Username, ":", 2)

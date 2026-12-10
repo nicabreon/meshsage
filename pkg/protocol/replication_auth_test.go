@@ -44,9 +44,13 @@ func TestClusterHMACRejectsShortKeysWrongKeysAndTampering(t *testing.T) {
 }
 
 func TestClusterSyncRequiresExplicitConfigurationAndResetsOnRestart(t *testing.T) {
-	previousDedicated, previousClientOnly := corenet.IsDedicated, corenet.IsClientOnly
-	corenet.IsDedicated, corenet.IsClientOnly = true, false
-	defer func() { corenet.IsDedicated, corenet.IsClientOnly = previousDedicated, previousClientOnly }()
+	previousDedicated, previousClientOnly := corenet.IsDedicated, corenet.IsClientOnly()
+	corenet.IsDedicated = true
+	corenet.SetIsClientOnly(false)
+	defer func() {
+		corenet.IsDedicated = previousDedicated
+		corenet.SetIsClientOnly(previousClientOnly)
+	}()
 
 	clusterSyncRuntimeMutex.Lock()
 	if clusterSyncRuntimeState != nil {

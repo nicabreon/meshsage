@@ -80,4 +80,3 @@ func SearchAliases(query string) ([]AliasSearchResult, error) {
 	}
 	return results, nil
 }
-

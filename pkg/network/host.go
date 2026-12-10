@@ -246,7 +246,7 @@ func NewNode(ctx context.Context, cfg Config) (host.Host, error) {
 
 	// Set global mode variables based on config
 	IsDedicated = cfg.IsDedicated
-	IsClientOnly = cfg.IsClientOnly
+	SetIsClientOnly(cfg.IsClientOnly)
 
 	// 0. Connection Manager (The "Bouncer")
 	// Limits active connections to save CPU/Battery/Bandwidth
@@ -254,7 +254,7 @@ func NewNode(ctx context.Context, cfg Config) (host.Host, error) {
 	highWater := 1000
 	maxReservations := 1000
 
-	if IsClientOnly || isAndroid {
+	if IsClientOnly() || isAndroid {
 		lowWater = 15
 		highWater = 40
 	} else if IsDedicated {
@@ -271,7 +271,7 @@ func NewNode(ctx context.Context, cfg Config) (host.Host, error) {
 	}
 
 	// 0.1 Resource Manager (The "Security Guard")
-	limitConfig := nodeResourceLimits(getSystemTotalMemory(), highWater, IsClientOnly || isAndroid)
+	limitConfig := nodeResourceLimits(getSystemTotalMemory(), highWater, IsClientOnly() || isAndroid)
 	limiter := rcmgr.NewFixedLimiter(limitConfig)
 	rm, err := rcmgr.NewResourceManager(limiter)
 	if err != nil {
@@ -397,7 +397,7 @@ func NewNode(ctx context.Context, cfg Config) (host.Host, error) {
 	}
 	GlobalHost = h
 
-	gater.Start(h)
+	gater.Start(h, ctx)
 
 	// Explicitly add private key to Peerstore to guarantee h.Peerstore().PrivKey(h.ID()) is never nil
 	if cfg.PrivateKey != nil {

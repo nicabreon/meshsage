@@ -84,19 +84,19 @@ func TestVerifySignedProfileResponseRequiresQueriedPeerIdentity(t *testing.T) {
 	otherKey, otherID := newProfileTestIdentity(t)
 
 	valid := signedProfileResponse(t, ownerKey, ownerID.String(), "Owner", "cid-owner")
-	if name, cid, ok := verifySignedProfileResponse(ownerID.String(), valid); !ok || name != "Owner" || cid != "cid-owner" {
+	if name, cid, _, ok := verifySignedProfileResponse(ownerID.String(), valid); !ok || name != "Owner" || cid != "cid-owner" {
 		t.Fatalf("valid owner response rejected: name=%q cid=%q ok=%t", name, cid, ok)
 	}
 
 	other := signedProfileResponse(t, otherKey, otherID.String(), "Other", "cid-other")
-	if name, cid, ok := verifySignedProfileResponse(ownerID.String(), other); ok {
+	if name, cid, _, ok := verifySignedProfileResponse(ownerID.String(), other); ok {
 		t.Fatalf("response for a different peer was accepted: name=%q cid=%q", name, cid)
 	}
 
 	// Even if the response names the requested peer, a signature made with a
 	// different private key must not authenticate the record.
 	wrongSigner := signedProfileResponse(t, otherKey, ownerID.String(), "Owner", "cid-attacker")
-	if name, cid, ok := verifySignedProfileResponse(ownerID.String(), wrongSigner); ok {
+	if name, cid, _, ok := verifySignedProfileResponse(ownerID.String(), wrongSigner); ok {
 		t.Fatalf("response signed by another identity was accepted: name=%q cid=%q", name, cid)
 	}
 }

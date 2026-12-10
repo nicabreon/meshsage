@@ -1,6 +1,7 @@
 package network
 
 import (
+	"context"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,14 +50,21 @@ func NewRestrictedConnectionGater(staticRelays []peer.AddrInfo) *RestrictedConne
 	}
 }
 
-func (g *RestrictedConnectionGater) Start(h host.Host) {
+// Start launches the dedicated-relay counter loop. It stops when ctx is
+// cancelled — the node lifecycle context — so a stopped or restarted node does
+// not strand this goroutine with a reference to the dead host. (Checking
+// h.Network() == nil is not a stop condition: the swarm stays non-nil after
+// host.Close.)
+func (g *RestrictedConnectionGater) Start(h host.Host, ctx context.Context) {
 	g.h = h
 	go func() {
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
 		for {
-			if h.Network() == nil {
+			select {
+			case <-ctx.Done():
 				return
+			case <-ticker.C:
 			}
 			count := 0
 			for _, p := range h.Network().Peers() {
@@ -71,17 +79,13 @@ func (g *RestrictedConnectionGater) Start(h host.Host) {
 				}
 			}
 			atomic.StoreInt32(&g.connectedRelaysCount, int32(count))
-
-			select {
-			case <-ticker.C:
-			}
 		}
 	}()
 }
 
 func (g *RestrictedConnectionGater) isAllowed(p peer.ID) bool {
 	// Jika bukan mode client-only, matikan batasan gater ini
-	if !IsClientOnly {
+	if !IsClientOnly() {
 		return true
 	}
 

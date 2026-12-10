@@ -61,15 +61,15 @@ func main() {
 	var expectedHeight int64
 	flag.Var(&repeated, "addr", "relay multiaddress; repeat for multiple targets")
 	flag.StringVar(&addresses, "addresses", "", "comma-separated relay multiaddresses")
-	flag.Int64Var(&expectedHeight, "expected-height", 529, "expected latest block height")
+	flag.Int64Var(&expectedHeight, "expected-height", -1, "expected latest block height (-1 verifies the relay's latest tip without a height assertion)")
 	flag.Parse()
 
 	targets, err := resolveTargets(repeated, addresses)
 	if err != nil {
 		fail(err)
 	}
-	if expectedHeight < 0 {
-		fail(errors.New("expected-height must be non-negative"))
+	if expectedHeight < -1 {
+		fail(errors.New("expected-height must be -1 or non-negative"))
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -148,6 +148,16 @@ func verifyTarget(parent context.Context, h host.Host, target peer.AddrInfo, exp
 		if conn.RemotePeer() != target.ID {
 			return summary{}, errors.New("connected peer identity mismatch")
 		}
+	}
+
+	if expectedHeight < 0 {
+		// Skip the fixed height assertion: discover the relay's latest tip and
+		// verify the whole chain up to it instead.
+		latest, err := requestBlock(parent, h, target.ID, -1)
+		if err != nil {
+			return summary{}, err
+		}
+		expectedHeight = latest.Header.Height
 	}
 
 	headers, err := requestHeaders(parent, h, target.ID, expectedHeight)
@@ -245,7 +255,9 @@ func requestBlock(parent context.Context, h host.Host, id peer.ID, height int64)
 	if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &block); err != nil {
 		return nil, errors.New("invalid latest block response")
 	}
-	if block.Header.Height != height {
+	// A negative height asks the relay for its latest committed block, so the
+	// equality check only applies to explicit heights.
+	if height >= 0 && block.Header.Height != height {
 		return nil, fmt.Errorf("latest block height mismatch: got %d, expected %d", block.Header.Height, height)
 	}
 	return &block, nil

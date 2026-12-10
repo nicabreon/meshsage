@@ -178,6 +178,57 @@ func CommitReceivedEnvelope(commit ReceiveCommit) error {
 	return tx.Commit()
 }
 
+// PendingReceivedEnvelope is a staged plaintext awaiting delivery.
+type PendingReceivedEnvelope struct {
+	RowID        int64
+	EnvelopeHash string
+	PeerID       string
+	Plaintext    string
+}
+
+// ListPendingReceivedEnvelopes returns staged plaintexts in rowid order after
+// afterRowID so a recovery worker can paginate through the WHOLE table — a
+// fixed first page would let a prefix of permanently failing rows starve valid
+// messages behind it (reproduced: 64 failing rows blocked row 65 forever).
+func ListPendingReceivedEnvelopes(afterRowID int64, limit int) ([]PendingReceivedEnvelope, error) {
+	if DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	rows, err := DB.Query(`SELECT rowid, envelope_hash, peer_id, plaintext FROM pending_received_envelopes WHERE rowid > ? ORDER BY rowid ASC LIMIT ?`, afterRowID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PendingReceivedEnvelope
+	for rows.Next() {
+		var rec PendingReceivedEnvelope
+		var stored string
+		if err := rows.Scan(&rec.RowID, &rec.EnvelopeHash, &rec.PeerID, &stored); err != nil {
+			return out, err
+		}
+		plaintext, err := DecryptColumn(stored)
+		if err != nil {
+			return out, err
+		}
+		rec.Plaintext = plaintext
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// PendingReceivedEnvelopeExists reports whether a staged plaintext is waiting
+// for this envelope. Callers use it to avoid acknowledging messages whose
+// delivery failure is transient: ACKing would purge the relay copy while the
+// staged plaintext still needs a retry.
+func PendingReceivedEnvelopeExists(envelopeHash string) (bool, error) {
+	if DB == nil {
+		return false, fmt.Errorf("database not initialized")
+	}
+	var exists bool
+	err := DB.QueryRow("SELECT EXISTS(SELECT 1 FROM pending_received_envelopes WHERE envelope_hash = ?)", envelopeHash).Scan(&exists)
+	return exists, err
+}
+
 func LoadPendingReceivedEnvelope(envelopeHash string) (string, error) {
 	if DB == nil {
 		return "", fmt.Errorf("database not initialized")

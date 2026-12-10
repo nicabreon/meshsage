@@ -174,9 +174,9 @@ func main() {
 
 	// 3. Global State Initialization
 	corenet.IsDedicated = *isDedicated
-	corenet.IsClientOnly = *isClientOnly
-	corenet.ForceClientOnly = *isClientOnly
-	logger.Info().Bool("dedicated", corenet.IsDedicated).Bool("clientOnly", corenet.IsClientOnly).Bool("forceClientOnly", corenet.ForceClientOnly).Msg("Node mode initialized")
+	corenet.SetIsClientOnly(*isClientOnly)
+	corenet.SetForceClientOnly(*isClientOnly)
+	logger.Info().Bool("dedicated", corenet.IsDedicated).Bool("clientOnly", corenet.IsClientOnly()).Bool("forceClientOnly", corenet.ForceClientOnly()).Msg("Node mode initialized")
 
 	// 4. Protocols
 	dhtRouting, err := corenet.SetupDHT(ctx, host)
@@ -230,13 +230,35 @@ func main() {
 		go corestore.StartGarbageCollector(ctx, 1*time.Hour, 14)
 	}
 	if *isClientOnly {
-		corenet.IsClientOnly = true
+		corenet.SetIsClientOnly(true)
 	}
 
 	// BUG-2/3 FIX: Deduplication map for peer connection events.
 	// libp2p fires PeerConnected for every new transport (QUIC, mDNS, circuit relay) separately.
 	// Without dedup, the same peer triggers infrastructure sync 2-3x within milliseconds.
 	var recentlyConnected sync.Map // map[peer.ID]time.Time
+
+	// Janitor: entries only need to outlive the 5s dedup window, so purge
+	// anything older than a minute. Without this the map grows without bound
+	// for the lifetime of a long-running relay as transient peers come and go.
+	go func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				cutoff := time.Now().Add(-time.Minute)
+				recentlyConnected.Range(func(key, value any) bool {
+					if last, ok := value.(time.Time); ok && last.Before(cutoff) {
+						recentlyConnected.Delete(key)
+					}
+					return true
+				})
+			}
+		}
+	}()
 
 	host.Network().Notify(&network.NotifyBundle{
 		ConnectedF: func(n network.Network, conn network.Conn) {
@@ -377,18 +399,31 @@ func main() {
 		go corenet.StartNetworkMonitor(ctx, host)
 	}
 
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	if *isTUI {
-		coretui.StartTUI(ctx, host, func(cmd string) {
-			coreproto.ProcessCommand(ctx, host, priv, cmd)
-		})
+		// The TUI captures Ctrl-C itself (bubbletea quits the program and
+		// StartTUI returns), but SIGTERM (docker stop, system shutdown) would
+		// otherwise kill the process with no graceful shutdown. Watch for it
+		// while the TUI runs.
+		tuiDone := make(chan struct{})
+		go func() {
+			defer close(tuiDone)
+			coretui.StartTUI(ctx, host, func(cmd string) {
+				coreproto.ProcessCommand(ctx, host, priv, cmd)
+			})
+		}()
+		select {
+		case <-stop:
+			logger.Info().Msg("Signal received while TUI is active; exiting")
+		case <-tuiDone:
+		}
 	} else {
 		logger.Info().Msg("Meshsage Node is ready and listening for peers...")
 
 		go coreproto.StartChatPrompt(ctx, host, priv)
 
 		// Wait for termination
-		stop := make(chan os.Signal, 1)
-		signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 		<-stop
 	}
 

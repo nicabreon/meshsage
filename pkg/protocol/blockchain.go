@@ -376,7 +376,7 @@ func ReplayAllBlocks() error {
 			return fmt.Errorf("invalid stored block hash at height %d", height)
 		}
 		if txsJSON == "null" {
-			if corenet.IsDedicated || !corenet.IsClientOnly {
+			if corenet.IsDedicated || !corenet.IsClientOnly() {
 				return fmt.Errorf("missing full block body at height %d", height)
 			}
 		} else {
@@ -734,6 +734,13 @@ func verifyHeaderInternal(header *BlockHeader, expectedHeight int64, expectedPre
 	}
 	if header.PrevBlockHash != expectedPrevHash {
 		return fmt.Errorf("header prev hash mismatch: expected %s, got %s", expectedPrevHash, header.PrevBlockHash)
+	}
+	// Reject headers stamped too far in the future (untrusted validator clocks,
+	// replay flooding). Block timestamps are unix milliseconds. A lower bound is
+	// deliberately not enforced here: legacy/synthetic chains legitimately carry
+	// small timestamps.
+	if header.Timestamp > GetVirtualTime().Add(10*time.Minute).UnixMilli() {
+		return fmt.Errorf("header timestamp too far in the future: %d", header.Timestamp)
 	}
 	if header.TransactionsHash == "" {
 		return fmt.Errorf("missing transaction commitment: legacy blockchain requires an authenticated v2 migration")
@@ -1124,6 +1131,48 @@ func RequestBlocksFromPeer(ctx context.Context, h host.Host, p peer.ID, startHei
 	return nil
 }
 
+// FetchBlocksThrough pulls blocks up to endHeight from p in server-bounded
+// chunks. Relays reject a single range of maxBlockSyncBatch or more blocks, so
+// a gap of 1000+ blocks used to be unrecoverable: every request was rejected
+// and the ledger stalled behind the network forever. Each chunk restarts from
+// the ledger's actual height so a partial chunk retries only the missing
+// suffix.
+func FetchBlocksThrough(ctx context.Context, h host.Host, p peer.ID, endHeight int64) error {
+	for attempt := 0; attempt < 32; attempt++ {
+		blockchainMutex.RLock()
+		start := latestBlockHeight + 1
+		blockchainMutex.RUnlock()
+		if start > endHeight {
+			return nil
+		}
+		end := start + maxBlockSyncBatch - 1
+		if end > endHeight {
+			end = endHeight
+		}
+		if err := RequestBlocksFromPeer(ctx, h, p, start, end); err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("catch-up did not converge after 32 chunks")
+}
+
+// FirstDedicatedRelay returns the first connected peer advertising the
+// dedicated-relay protocol, or "" when none is connected.
+func FirstDedicatedRelay(h host.Host) peer.ID {
+	for _, p := range h.Network().Peers() {
+		protos, err := h.Peerstore().GetProtocols(p)
+		if err != nil {
+			continue
+		}
+		for _, proto := range protos {
+			if string(proto) == DedicatedProtocolID {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
 // VerifyAndAddBlock validates block, saves to DB, updates state, and advances latest height
 func VerifyAndAddBlock(block *Block) error {
 	if block == nil {
@@ -1230,7 +1279,7 @@ func getBlockSyncTopic() (*pubsub.Topic, error) {
 }
 
 func SetupBlockSyncGossip(ctx context.Context, h host.Host) {
-	if corenet.IsClientOnly {
+	if corenet.IsClientOnly() {
 		return
 	}
 
@@ -1269,11 +1318,16 @@ func SetupBlockSyncGossip(ctx context.Context, h host.Host) {
 					logger.Error().Err(err).Int64("height", block.Header.Height).Msg("Failed to apply gossip block")
 				}
 			} else if block.Header.Height > currentHeight+1 {
-				// We missed some blocks, trigger direct query sync from the sender
+				// We missed some blocks, fetch the whole gap from the sender in
+				// server-bounded chunks. A gap wider than one request batch
+				// used to be unrecoverable because the oversized request was
+				// silently rejected every time.
 				logger.Info().Int64("current", currentHeight).Int64("received", block.Header.Height).Msg("BLOCKCHAIN: Detected sync gap, fetching missing blocks")
-				go func(peerID peer.ID, start, end int64) {
-					_ = RequestBlocksFromPeer(ctx, h, peerID, start, end)
-				}(msg.ReceivedFrom, currentHeight+1, block.Header.Height)
+				go func(peerID peer.ID, end int64) {
+					if err := FetchBlocksThrough(ctx, h, peerID, end); err != nil {
+						logger.Warn().Err(err).Int64("target", end).Msg("BLOCKCHAIN: gap catch-up did not complete; will retry on the next gossip block")
+					}
+				}(msg.ReceivedFrom, block.Header.Height)
 			}
 		}
 	}()
@@ -1405,7 +1459,7 @@ func InitializeBlockchain(ctx context.Context, h host.Host) {
 	setupBlockHeaderQueryProtocol(h)
 
 	// Join GossipSub block sync channel (unless client-only)
-	if !corenet.IsClientOnly {
+	if !corenet.IsClientOnly() {
 		SetupBlockSyncGossip(syncCtx, h)
 	}
 
@@ -1415,7 +1469,7 @@ func InitializeBlockchain(ctx context.Context, h host.Host) {
 		logger.Info().Msg("Blockchain Validator Node Engine Initialized")
 	} else {
 		logger.Info().Msg("Blockchain Light Client Engine Initialized")
-		if corenet.IsClientOnly {
+		if corenet.IsClientOnly() {
 			startHeaderSyncLoop(syncCtx, h)
 			logger.Info().Msg("Blockchain Header Sync Loop started on client-only node")
 		}
@@ -1425,34 +1479,44 @@ func InitializeBlockchain(ctx context.Context, h host.Host) {
 	go func() {
 		// Client-only nodes keep startup light by syncing signed headers. Alias
 		// resolution fetches an exact full block only when it needs an inclusion proof.
-		if corenet.IsClientOnly {
+		if corenet.IsClientOnly() {
 			return
 		}
-		time.Sleep(3 * time.Second) // wait for connections
-		blockchainMutex.RLock()
-		currentH := latestBlockHeight
-		blockchainMutex.RUnlock()
-
-		peers := h.Network().Peers()
-		for _, p := range peers {
-			// Find dedicated relays
-			protos, err := h.Peerstore().GetProtocols(p)
-			if err == nil {
-				isDedicated := false
-				for _, proto := range protos {
-					if string(proto) == "/p2p-core/infra/dedicated/1.1.0" {
-						isDedicated = true
-						break
-					}
+		// Retry until a dedicated relay is reachable: the old one-shot fired a
+		// single request 3s after boot and gave up silently when no relay had
+		// connected yet (slow network, relay restart...), leaving the node
+		// permanently behind the chain.
+		for attempt := 0; attempt < 6; attempt++ {
+			select {
+			case <-syncCtx.Done():
+				return
+			case <-time.After(3 * time.Second):
+			}
+			relay := FirstDedicatedRelay(h)
+			if relay == "" {
+				continue
+			}
+			logger.Info().Str("relay", relay.String()).Msg("Requesting blockchain ledger sync catchup from Dedicated Relay")
+			// Keep pulling while the relay still has newer blocks: one request
+			// covers at most maxBlockSyncBatch-1 blocks, so a chain further
+			// ahead needs consecutive rounds.
+			for {
+				blockchainMutex.RLock()
+				currentH := latestBlockHeight
+				blockchainMutex.RUnlock()
+				if err := FetchBlocksThrough(syncCtx, h, relay, currentH+maxBlockSyncBatch); err != nil {
+					logger.Warn().Err(err).Msg("Blockchain startup catch-up stopped early")
+					return
 				}
-				if isDedicated {
-					logger.Info().Str("relay", p.String()).Msg("Requesting blockchain ledger sync catchup from Dedicated Relay")
-					// Query high range, e.g. up to currentH + 1000
-					_ = RequestBlocksFromPeer(syncCtx, h, p, currentH+1, currentH+1000)
-					break
+				blockchainMutex.RLock()
+				advanced := latestBlockHeight
+				blockchainMutex.RUnlock()
+				if advanced == currentH {
+					return // relay has nothing newer: fully caught up
 				}
 			}
 		}
+		logger.Info().Msg("Blockchain startup catch-up found no dedicated relay in time")
 	}()
 }
 
@@ -1464,11 +1528,20 @@ func ShutdownBlockchain() {
 		close(blockProducerClose)
 		blockProducerClose = nil
 	}
+	// Close and clear the block-sync topic under its own lock: every other
+	// accessor (getBlockSyncTopic, BroadcastBlock) guards blockSyncTopic with
+	// blockSyncTopicMtx, so nil-ing it under blockchainMutex raced with them.
+	// Closing the topic also stops the GossipSub handle leaking at shutdown.
+	blockSyncTopicMtx.Lock()
+	if blockSyncTopic != nil {
+		_ = blockSyncTopic.Close()
+		blockSyncTopic = nil
+	}
+	blockSyncTopicMtx.Unlock()
 	blockchainMutex.Lock()
 	blockchainInitialized = false
 	latestBlockHeight = -1
 	latestBlockHash = ""
-	blockSyncTopic = nil
 	globalHost = nil
 	aliasMutex.Lock()
 	confirmedAliasStore = make(map[string]AliasRecord)

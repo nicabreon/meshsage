@@ -16,8 +16,14 @@ func SendStatusUpdate(ctx context.Context, h host.Host, targetID peer.ID, refID 
 
 	// DIGITAL SIGNATURE: Tanda tangani (Content + ID) agar konsisten
 	privKey := h.Peerstore().PrivKey(h.ID())
+	if privKey == nil {
+		return fmt.Errorf("local identity key unavailable")
+	}
 	dataToSign := []byte(status + msgID) // Di sini status bertindak sebagai Content
-	sigBytes, _ := privKey.Sign(dataToSign)
+	sigBytes, err := privKey.Sign(dataToSign)
+	if err != nil {
+		return err
+	}
 	sigB64 := base64.StdEncoding.EncodeToString(sigBytes)
 
 	msgEnv := MessageEnvelope{

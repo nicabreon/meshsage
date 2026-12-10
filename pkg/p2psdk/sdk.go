@@ -152,11 +152,12 @@ func GetPeerID() *C.char {
 //export RegisterAlias
 func RegisterAlias(name *C.char) *C.char {
 	nodeMutex.Lock()
-	defer nodeMutex.Unlock()
-	if nodeInstance == nil {
+	inst := nodeInstance
+	nodeMutex.Unlock()
+	if inst == nil {
 		return cString("Node not initialized")
 	}
-	err := coreproto.RegisterAlias(nodeInstance.ctx, nodeInstance.host, goString(name), nodeInstance.host.ID().String())
+	err := coreproto.RegisterAlias(inst.ctx, inst.host, goString(name), inst.host.ID().String())
 	if err != nil {
 		return cString(err.Error())
 	}
@@ -166,11 +167,12 @@ func RegisterAlias(name *C.char) *C.char {
 //export ResolveAlias
 func ResolveAlias(name *C.char) *C.char {
 	nodeMutex.Lock()
-	defer nodeMutex.Unlock()
-	if nodeInstance == nil {
+	inst := nodeInstance
+	nodeMutex.Unlock()
+	if inst == nil {
 		return cString("")
 	}
-	res, err := coreproto.ResolveAlias(nodeInstance.ctx, nodeInstance.host, goString(name))
+	res, err := coreproto.ResolveAlias(inst.ctx, inst.host, goString(name))
 	if err != nil {
 		return cString("")
 	}
@@ -180,8 +182,9 @@ func ResolveAlias(name *C.char) *C.char {
 //export SendMessage
 func SendMessage(target *C.char, message *C.char) *C.char {
 	nodeMutex.Lock()
-	defer nodeMutex.Unlock()
-	if nodeInstance == nil {
+	inst := nodeInstance
+	nodeMutex.Unlock()
+	if inst == nil {
 		return cString("Node not initialized")
 	}
 
@@ -189,7 +192,7 @@ func SendMessage(target *C.char, message *C.char) *C.char {
 	msgStr := goString(message)
 
 	if strings.HasPrefix(targetStr, "@") {
-		resolved, err := coreproto.ResolveAlias(nodeInstance.ctx, nodeInstance.host, targetStr)
+		resolved, err := coreproto.ResolveAlias(inst.ctx, inst.host, targetStr)
 		if err != nil {
 			return cString(err.Error())
 		}
@@ -201,7 +204,7 @@ func SendMessage(target *C.char, message *C.char) *C.char {
 		return cString(err.Error())
 	}
 
-	_, err = coreproto.SendMessage(nodeInstance.ctx, nodeInstance.host, nodeInstance.priv, targetID, msgStr)
+	_, err = coreproto.SendMessage(inst.ctx, inst.host, inst.priv, targetID, msgStr)
 	if err != nil {
 		return cString(err.Error())
 	}
@@ -211,15 +214,16 @@ func SendMessage(target *C.char, message *C.char) *C.char {
 //export CreateGroup
 func CreateGroup(groupID *C.char, membersCSV *C.char) *C.char {
 	nodeMutex.Lock()
-	defer nodeMutex.Unlock()
-	if nodeInstance == nil {
+	inst := nodeInstance
+	nodeMutex.Unlock()
+	if inst == nil {
 		return cString("SDK not initialized")
 	}
 	gid := C.GoString(groupID)
 	mCSV := C.GoString(membersCSV)
 	members := strings.Split(mCSV, ",")
 
-	err := coreproto.JoinGroup(nodeInstance.ctx, nodeInstance.host, nodeInstance.priv, gid, members)
+	err := coreproto.JoinGroup(inst.ctx, inst.host, inst.priv, gid, members)
 	if err != nil {
 		return cString(err.Error())
 	}
@@ -229,14 +233,15 @@ func CreateGroup(groupID *C.char, membersCSV *C.char) *C.char {
 //export SendGroupMessage
 func SendGroupMessage(groupID *C.char, message *C.char) *C.char {
 	nodeMutex.Lock()
-	defer nodeMutex.Unlock()
-	if nodeInstance == nil {
+	inst := nodeInstance
+	nodeMutex.Unlock()
+	if inst == nil {
 		return cString("SDK not initialized")
 	}
 	gid := C.GoString(groupID)
 	msg := C.GoString(message)
 
-	err := coreproto.SendGroupMessage(nodeInstance.ctx, nodeInstance.host, gid, msg)
+	err := coreproto.SendGroupMessage(inst.ctx, inst.host, gid, msg)
 	if err != nil {
 		return cString(err.Error())
 	}

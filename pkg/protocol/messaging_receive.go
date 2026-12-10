@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"strconv"
 	"strings"
@@ -21,6 +22,15 @@ import (
 )
 
 // ProcessSecureEnvelope menangani dekripsi X3DH dan pemrosesan JSON payload
+// receiveEnvelopeHash derives the durable hash that keys staged plaintexts
+// (pending_received_envelopes) and processed receipts. It must be derived from
+// the same inputs everywhere — the mailbox relay's msgHash is a different
+// namespace and must never be looked up against this table.
+func receiveEnvelopeHash(senderID peer.ID, localID peer.ID, envelope string) string {
+	envHashBytes := sha256.Sum256([]byte(senderID.String() + "\x00" + localID.String() + "\x00" + envelope))
+	return fmt.Sprintf("%x", envHashBytes)
+}
+
 func ProcessSecureEnvelope(ctx context.Context, h host.Host, senderID peer.ID, envelope string, msgHash string) (success bool) {
 	if h == nil || senderID == "" || len(envelope) == 0 || len(envelope) > MaxMessageSize {
 		return false
@@ -62,11 +72,18 @@ func ProcessSecureEnvelope(ctx context.Context, h host.Host, senderID peer.ID, e
 		if err != nil {
 			return false
 		}
-		actualEnvelope, err = VerifySignedEnvelope(envelope, pub)
+		var bound bool
+		actualEnvelope, bound, err = VerifySignedEnvelopeFor(envelope, pub, h.ID())
 		if err != nil {
 			logger.Warn().Err(err).Msg("Rejecting unauthenticated mailbox envelope")
 			processedMailboxMessages.Delete(msgHash)
 			return false
+		}
+		if !bound {
+			// Legacy envelope without a recipient binding: anyone holding a copy
+			// could have re-stored it at our coordinate, so a decryption failure
+			// must not make us ask the sender to reset the session.
+			ctx = context.WithValue(ctx, unboundMailboxEnvelopeKey{}, true)
 		}
 	} else if msgHash != "" {
 		processedMailboxMessages.Delete(msgHash)
@@ -74,8 +91,7 @@ func ProcessSecureEnvelope(ctx context.Context, h host.Host, senderID peer.ID, e
 	}
 	envelope = actualEnvelope
 
-	envHashBytes := sha256.Sum256([]byte(senderID.String() + "\x00" + h.ID().String() + "\x00" + envelope))
-	envHash := fmt.Sprintf("%x", envHashBytes)
+	envHash := receiveEnvelopeHash(senderID, h.ID(), envelope)
 	sessionMu := getSessionLock(senderID.String())
 	sessionMu.Lock()
 	defer sessionMu.Unlock()
@@ -442,12 +458,30 @@ func validateDecryptedPayload(h host.Host, senderID peer.ID, plaintext []byte) (
 	if env.ID == "" {
 		return env, fmt.Errorf("missing message ID")
 	}
+	if !safeMessageID(env.ID) {
+		return env, fmt.Errorf("invalid message ID")
+	}
 	switch env.Type {
 	case MsgTypeText, MsgTypeFile, MsgTypeGroup, MsgTypeStatus, MsgTypeHandshakeAck, MsgTypeProfileKeyShare, MsgTypeProfileUpdate:
 	default:
 		return env, fmt.Errorf("unknown message type")
 	}
-	if env.PoWDiff < 0 || env.PoWDiff > 256 || !env.VerifyPoW() {
+	// PoW anti-spam: user-visible content envelopes must meet the production
+	// difficulty floor regardless of what the sender declares. Control/status/
+	// profile envelopes have no floor so peers that legitimately send them
+	// without mined PoW (legacy senders, SendStatusUpdate, handshake acks)
+	// keep working. Mirrors the mailbox (mailbox_client.go) and blockchain
+	// (verifyTransactionEvidence) floors of 16, with the same test-mode
+	// relaxation. See VerifyPoW: it returns true for PoWDiff <= 0.
+	minPoWDiff := 0
+	switch env.Type {
+	case MsgTypeText, MsgTypeFile, MsgTypeGroup:
+		minPoWDiff = 16
+		if flag.Lookup("test.v") != nil {
+			minPoWDiff = 1
+		}
+	}
+	if env.PoWDiff < minPoWDiff || env.PoWDiff > 256 || !env.VerifyPoW() {
 		return env, fmt.Errorf("invalid proof of work")
 	}
 	if env.Signature != "" {
@@ -499,10 +533,13 @@ func handleIncomingPayload(ctx context.Context, h host.Host, senderID peer.ID, e
 				cid = ""
 				path = ""
 			}
-			if err := corestore.SavePeerProfile(senderID.String(), name, cid, avatarKey, path); err != nil {
+			// Gate on the publish timestamp: an old key share (delayed mailbox
+			// delivery) must not replace the key of a newer avatar version.
+			applied, err := corestore.SavePeerProfileUpdate(senderID.String(), name, cid, avatarKey, path, env.Timestamp/int64(time.Second))
+			if err != nil {
 				return false
 			}
-			if cid != "" {
+			if applied && cid != "" {
 				TriggerAvatarDownload(senderID.String(), cid, avatarKey)
 			}
 		}
@@ -521,10 +558,13 @@ func handleIncomingPayload(ctx context.Context, h host.Host, senderID peer.ID, e
 		}
 		if err := json.Unmarshal([]byte(env.Content), &payload); err == nil {
 			_, _, _, path, _ := corestore.GetPeerProfile(senderID.String())
-			if err := corestore.SavePeerProfile(senderID.String(), payload.DisplayName, payload.AvatarCID, payload.AvatarKey, path); err != nil {
+			// Gate on the publish timestamp so delayed mailbox delivery of an
+			// older profile update cannot clobber a newer one.
+			applied, err := corestore.SavePeerProfileUpdate(senderID.String(), payload.DisplayName, payload.AvatarCID, payload.AvatarKey, path, env.Timestamp/int64(time.Second))
+			if err != nil {
 				return false
 			}
-			if payload.AvatarCID != "" && payload.AvatarKey != "" {
+			if applied && payload.AvatarCID != "" && payload.AvatarKey != "" {
 				TriggerAvatarDownload(senderID.String(), payload.AvatarCID, payload.AvatarKey)
 			}
 		}
@@ -605,9 +645,11 @@ func handleIncomingPayload(ctx context.Context, h host.Host, senderID peer.ID, e
 					}
 				}
 
-				// Process from oldest to newest so the newest becomes the active key
+				// Payload is ordered oldest→newest; process in order so the
+				// NEWEST (last) key becomes the active key while every key
+				// is still saved to history.
 				savedCount := 0
-				for i := len(keyB64s) - 1; i >= 0; i-- {
+				for i := 0; i < len(keyB64s); i++ {
 					keyBytes, errDec := base64.StdEncoding.DecodeString(keyB64s[i])
 					if errDec == nil {
 						if err := corestore.SaveGroupSenderKey(groupID, senderID.String(), keyBytes); err != nil {
@@ -796,3 +838,19 @@ func handleIncomingPayload(ctx context.Context, h host.Host, senderID peer.ID, e
 		return true
 	}
 }
+
+// maxMessageIDLen bounds sender-chosen message IDs. Real IDs are short hex.
+const maxMessageIDLen = 128
+
+// safeMessageID rejects sender-chosen IDs that could act as a path component
+// (clients build media file names from the message ID) or are oversized.
+func safeMessageID(id string) bool {
+	if len(id) > maxMessageIDLen || strings.Contains(id, "..") {
+		return false
+	}
+	return !strings.ContainsAny(id, "/\\\x00")
+}
+
+// unboundMailboxEnvelopeKey marks a receive context whose envelope came from a
+// mailbox without a recipient binding (sent by an older client).
+type unboundMailboxEnvelopeKey struct{}

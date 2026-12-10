@@ -223,17 +223,19 @@ func PrepareSecureEnvelope(ctx context.Context, h host.Host, priv crypto.PrivKey
 	// BUG-03: Lock per-peer agar tidak ada race condition pada session state
 	sessionMu := getSessionLock(targetID.String())
 	sessionMu.Lock()
-	defer sessionMu.Unlock()
 	if err := ctx.Err(); err != nil {
+		sessionMu.Unlock()
 		return "", err
 	}
 
 	// 1. Cek apakah sudah punya sesi aktif (Session Cache)
 	stored, err := corestore.LoadSessionState(targetID.String())
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		sessionMu.Unlock()
 		return "", err
 	}
 	if err == nil && stored.RootKey != "" {
+		defer sessionMu.Unlock()
 		session, err := decodeStoredRatchet(stored)
 		if err != nil {
 			return "", err
@@ -255,15 +257,22 @@ func PrepareSecureEnvelope(ctx context.Context, h host.Host, priv crypto.PrivKey
 		return finalWireEnvelope, nil
 	}
 
-	// 2. Jika tidak ada sesi, lakukan alur X3DH
+	// 2. Jika tidak ada sesi, lakukan alur X3DH. The per-peer lock must NOT be
+	// held across the FetchPreKey relay dials below (up to N×4s per relay):
+	// receivers of the same peer starve and mailbox ACKs time out. Release for
+	// the network phase; only the session install at the end re-acquires it.
+	// The cooldown below already guarantees at most one X3DH initiation per
+	// interval, so the unlocked window cannot stampede handshakes.
 	now := time.Now()
 	if lastVal, ok := x3dhInitiateCooldown.Load(targetID.String()); ok {
 		if lastTime, ok := lastVal.(time.Time); ok && now.Sub(lastTime) < x3dhInitiateInterval {
 			logger.Debug().Str("target", targetID.String()).Msg("X3DH handshake skipped (cooldown active to prevent spam)")
+			sessionMu.Unlock()
 			return "", fmt.Errorf("X3DH handshake cooldown active")
 		}
 	}
 	x3dhInitiateCooldown.Store(targetID.String(), now)
+	sessionMu.Unlock()
 
 	var keyID, pubKeyB64 string
 	preKeyFound := false
@@ -364,6 +373,38 @@ func PrepareSecureEnvelope(ctx context.Context, h host.Host, priv crypto.PrivKey
 	encryptedBytes, err := corecrypto.EncryptMessageRaw(aesKey, jsonPayload)
 	if err != nil {
 		return "", err
+	}
+
+	// Re-acquire the per-peer lock for the session install: concurrent session
+	// state mutations for this peer must stay serialized.
+	sessionMu.Lock()
+	defer sessionMu.Unlock()
+
+	// Double-checked install: while the lock was released for the relay dials,
+	// an incoming handshake (or another sender) may have established a session
+	// for this peer. Re-read the stored session and, if one now exists, encrypt
+	// with it instead of silently overwriting the active epoch with our
+	// prepared handshake — the receiver never sees our handshake, so no epoch
+	// conflict can arise and archive ordering stays consistent.
+	storedNow, storedErr := corestore.LoadSessionState(targetID.String())
+	if storedErr == nil && storedNow.RootKey != "" {
+		existing, decErr := decodeStoredRatchet(storedNow)
+		if decErr == nil {
+			if len(existing.SendChainKey) == 0 {
+				existing.SendChainKey = existing.RootKey
+			}
+			if ciphertext, encErr := existing.EncryptWithRatchet(string(jsonPayload)); encErr == nil {
+				drEnvelope := fmt.Sprintf("DR:%s", base64.StdEncoding.EncodeToString([]byte(ciphertext)))
+				if len(drEnvelope) <= MaxMessageSize {
+					if saveErr := corestore.SaveSessionState(*updatedStoredRatchet(storedNow, existing)); saveErr == nil {
+						return drEnvelope, nil
+					}
+				}
+			}
+		}
+		// Any failure above falls through to installing our prepared handshake,
+		// which remains correct (the receiver archives/conflicts resolve by
+		// epoch preference).
 	}
 
 	// Format: X3DH:keyID:ePub:senderRatchetPub:encryptedPayload
@@ -721,7 +762,7 @@ func transmitEnvelope(ctx context.Context, h host.Host, target peer.ID, finalWir
 	if priv == nil {
 		return fmt.Errorf("local identity key unavailable for mailbox signing")
 	}
-	sigWrapped, errSig := WrapEnvelopeWithSignature(priv, finalWireEnvelope)
+	sigWrapped, errSig := WrapEnvelopeForRecipient(priv, finalWireEnvelope, target)
 	if errSig != nil {
 		return fmt.Errorf("failed to sign mailbox envelope: %w", errSig)
 	}

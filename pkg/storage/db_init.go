@@ -63,7 +63,10 @@ func InitDatabase(dbPath string) error {
 		status TEXT DEFAULT 'unread',
 		timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
 	);
-	
+	-- Speed up isKnownChatPeer's peer lookup, which otherwise full-scans messages.
+	CREATE INDEX IF NOT EXISTS idx_messages_sender_id ON messages(sender_id);
+	CREATE INDEX IF NOT EXISTS idx_messages_recipient_id ON messages(recipient_id);
+
 	-- Create mailbox table for Store-and-Forward (Offline Messages)
 	CREATE TABLE IF NOT EXISTS mailbox (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -316,23 +319,23 @@ func InitDatabase(dbPath string) error {
 		logger.Info().Msg("Running database migration to version 2...")
 
 		// Drop deprecated legacy group_members table
-		_, err = DB.Exec("DROP TABLE IF EXISTS group_members;")
-		if err != nil {
-			logger.Error().Err(err).Msg("Migration v2: failed to drop group_members table")
+		if _, err := DB.Exec("DROP TABLE IF EXISTS group_members;"); err != nil {
+			// Abort instead of swallowing: bumping user_version past a failed
+			// step would permanently skip this migration.
+			return fmt.Errorf("migration v2: failed to drop group_members table: %w", err)
 		}
 
 		// Clean up legacy/corrupted signaling and decryption error messages from SQLite DB.
 		// This handles data saved by older versions of the app before filtering was added.
-		_, err = DB.Exec(`DELETE FROM messages WHERE 
+		if _, err := DB.Exec(`DELETE FROM messages WHERE
 			content LIKE '%"msg_type":"call_signal"%'
 			OR content LIKE '[Error: Failed to decrypt%'
 			OR content LIKE '[Error:%decrypt%'
 			OR content LIKE '{"type":"offer"%'
 			OR content LIKE '{"type":"answer"%'
 			OR content LIKE '{"type":"candidate"%'
-		`)
-		if err != nil {
-			logger.Error().Err(err).Msg("Migration v2: failed to clean up legacy signaling/error messages")
+		`); err != nil {
+			return fmt.Errorf("migration v2: failed to clean up legacy signaling/error messages: %w", err)
 		}
 
 		_, err = DB.Exec("PRAGMA user_version = 2;")
@@ -345,7 +348,7 @@ func InitDatabase(dbPath string) error {
 
 	if currentVersion < 3 {
 		logger.Info().Msg("Running database migration to version 3...")
-		_, err = DB.Exec(`CREATE TABLE IF NOT EXISTS blockchain_blocks (
+		if _, err := DB.Exec(`CREATE TABLE IF NOT EXISTS blockchain_blocks (
 			height INTEGER PRIMARY KEY,
 			block_hash TEXT UNIQUE NOT NULL,
 			prev_block_hash TEXT NOT NULL,
@@ -353,9 +356,8 @@ func InitDatabase(dbPath string) error {
 			validator_peer_id TEXT NOT NULL,
 			validator_signature TEXT NOT NULL,
 			transactions_json TEXT NOT NULL
-		);`)
-		if err != nil {
-			logger.Error().Err(err).Msg("Migration v3: failed to create blockchain_blocks table")
+		);`); err != nil {
+			return fmt.Errorf("migration v3: failed to create blockchain_blocks table: %w", err)
 		}
 
 		_, err = DB.Exec("PRAGMA user_version = 3;")
@@ -374,6 +376,17 @@ func InitDatabase(dbPath string) error {
 		}
 		if _, err := DB.Exec("PRAGMA user_version = 4;"); err != nil {
 			return fmt.Errorf("failed to update user_version to 4: %w", err)
+		}
+	}
+
+	if currentVersion < 5 {
+		// Persist the signed publish timestamp so stale profile publishes
+		// (replays, out-of-order mailbox delivery) can be rejected.
+		if err := EnsureColumn("profile_store", "publish_ts", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return fmt.Errorf("failed to migrate profile publish timestamps: %w", err)
+		}
+		if _, err := DB.Exec("PRAGMA user_version = 5;"); err != nil {
+			return fmt.Errorf("failed to update user_version to 5: %w", err)
 		}
 	}
 

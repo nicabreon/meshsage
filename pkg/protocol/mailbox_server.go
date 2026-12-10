@@ -132,6 +132,11 @@ func handleMailboxStream(h host.Host, s network.Stream) {
 				logger.Error().Err(err).Msg("Database error while saving mailbox message")
 				s.Write([]byte("ERROR\n"))
 			} else {
+				// SaveMailboxMessage enforces the per-coordinate cap itself (so
+				// every write path is bounded); surface any enforcement error.
+				if err := corestore.EnforceMailboxCoordQuota(coord, corestore.MaxMailboxMessagesPerCoord); err != nil {
+					logger.Warn().Err(err).Str("coord", FormatPeerID(coord)).Msg("Mailbox STORE: failed to enforce per-coordinate quota")
+				}
 				logger.Debug().Str("coord", coord).Msg("Message stored in mailbox")
 				s.Write([]byte("OK\n"))
 				NotifyRecipient(coord)

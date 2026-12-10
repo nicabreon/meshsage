@@ -1,11 +1,20 @@
 services:
   relay-server:
     build: .
+    # Dedicated relays require a validated cluster key file since the
+    # "require private cluster keys for dedicated relays" change: without
+    # CLUSTER_SECRET_FILE the node exits before identity/network/db init.
+    # Generate it once with:
+    #   umask 077; ( set -C; openssl rand -hex 32 > ./test_data/cluster.secret )
+    # and rotate it across every dedicated member together.
     command: ["-dedicated", "-port", "4001", "-debug"]
+    environment:
+      - CLUSTER_SECRET_FILE=/secure/cluster.secret
     ports:
       - "4001:4001"
     volumes:
       - ./test_data/relay:/app/.data
+      - ./test_data/cluster.secret:/secure/cluster.secret:ro
     networks:
       - net-a
       - net-b

@@ -77,7 +77,7 @@ func SetupDiscovery(ctx context.Context, h host.Host) error {
 
 			// Forced clients with a healthy set of infrastructure connections have
 			// no need for global rendezvous. DHT remains available for targeted lookups.
-			attemptRan, attemptOK := runBroadRendezvousIfNeeded(ForceClientOnly, connectedInfrastructurePeers(h), func() bool {
+			attemptRan, attemptOK := runBroadRendezvousIfNeeded(ForceClientOnly(), connectedInfrastructurePeers(h), func() bool {
 				return runDHTRendezvous(ctx, h)
 			})
 			if !attemptRan {

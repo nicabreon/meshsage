@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -251,7 +252,21 @@ func handleAliasStream(h host.Host, s network.Stream) {
 
 				pubKeyStr := base64.StdEncoding.EncodeToString(pubKeyBytes)
 				aliasMutex.Lock()
-				// 5. Simpan ke Database & Memory
+				// 5. Re-check under the lock: a concurrent registration on this
+				// node (or a reconciliation winner) may have claimed the alias
+				// while this handler was doing its 3-second network query above.
+				// Saving without re-checking let the second claimant silently
+				// overwrite the first.
+				if existing, exists := aliasStore[aliasHash]; exists {
+					if !existing.PubKey.Equals(pubKey) {
+						aliasMutex.Unlock()
+						logger.Warn().Str("alias", aliasName).Msg("REJECTED: alias claimed concurrently with a different key")
+						s.Write([]byte("ERROR_ALREADY_OWNED\n"))
+						return
+					}
+					// Same key re-registering: idempotent, fall through to re-save.
+				}
+				// Simpan ke Database & Memory
 				logger.Info().Str("alias", aliasName).Str("hash", aliasHash).Msg("ALIAS SERVICE: Storing new alias registration")
 
 				err = corestore.SaveAlias(aliasHash, aliasName, targetPeerID, pubKeyBytes)
@@ -934,64 +949,82 @@ func ResolveGroupMetadata(ctx context.Context, h host.Host, alias string) (cores
 		if err != nil {
 			continue
 		}
-		defer s.Close()
 
-		cmd := fmt.Sprintf("RESOLVE_GROUP %s\n", alias)
-		_ = s.SetWriteDeadline(time.Now().Add(2 * time.Second))
-		_, err = s.Write([]byte(cmd))
-		if err != nil {
-			continue
-		}
+		// Close the stream at the end of each attempt: a defer here would keep
+		// every probed stream open until the whole function returns.
+		found, meta := func() (bool, corestore.GroupMetadata) {
+			defer s.Close()
 
-		_ = s.SetReadDeadline(time.Now().Add(2 * time.Second))
-		respBuf := bufio.NewReader(s)
-		resp, err := respBuf.ReadString('\n')
-		if err != nil {
-			continue
-		}
+			cmd := fmt.Sprintf("RESOLVE_GROUP %s\n", alias)
+			_ = s.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			_, err = s.Write([]byte(cmd))
+			if err != nil {
+				return false, corestore.GroupMetadata{}
+			}
 
-		resp = strings.TrimSpace(resp)
-		if strings.HasPrefix(resp, "FOUND_GROUP ") {
-			parts := strings.SplitN(resp, " ", 2)
-			if len(parts) == 2 {
-				metaBytes, errDec := base64.StdEncoding.DecodeString(parts[1])
-				if errDec == nil {
-					var m corestore.GroupMetadata
-					if errU := json.Unmarshal(metaBytes, &m); errU == nil && m.GroupAlias == alias && VerifyGroupMetadata(h, m) == nil {
-						return m, nil
+			_ = s.SetReadDeadline(time.Now().Add(2 * time.Second))
+			respBuf := bufio.NewReader(s)
+			resp, err := respBuf.ReadString('\n')
+			if err != nil {
+				return false, corestore.GroupMetadata{}
+			}
+
+			resp = strings.TrimSpace(resp)
+			if strings.HasPrefix(resp, "FOUND_GROUP ") {
+				parts := strings.SplitN(resp, " ", 2)
+				if len(parts) == 2 {
+					metaBytes, errDec := base64.StdEncoding.DecodeString(parts[1])
+					if errDec == nil {
+						var m corestore.GroupMetadata
+						if errU := json.Unmarshal(metaBytes, &m); errU == nil && m.GroupAlias == alias && VerifyGroupMetadata(h, m) == nil {
+							return true, m
+						}
 					}
 				}
 			}
+			return false, corestore.GroupMetadata{}
+		}()
+		if found {
+			return meta, nil
 		}
 	}
 	return corestore.GroupMetadata{}, fmt.Errorf("group metadata not found in network")
 }
 
 // isPublicAddr returns true if the multiaddr contains a public IP address.
+// Loopback, RFC1918 private, link-local, IPv6 ULA (fc00::/7) and the CGNAT
+// range 100.64.0.0/10 (carrier/VPN overlay space) are treated as non-public.
+// Addresses without an IP component are not considered public.
 func isPublicAddr(addrStr string) bool {
-	if strings.Contains(addrStr, "/ip4/127.0.0.1") ||
-		strings.Contains(addrStr, "/ip4/192.168.") ||
-		strings.Contains(addrStr, "/ip4/10.") ||
-		strings.Contains(addrStr, "/ip4/172.16.") ||
-		strings.Contains(addrStr, "/ip4/172.17.") ||
-		strings.Contains(addrStr, "/ip4/172.18.") ||
-		strings.Contains(addrStr, "/ip4/172.19.") ||
-		strings.Contains(addrStr, "/ip4/172.20.") ||
-		strings.Contains(addrStr, "/ip4/172.21.") ||
-		strings.Contains(addrStr, "/ip4/172.22.") ||
-		strings.Contains(addrStr, "/ip4/172.23.") ||
-		strings.Contains(addrStr, "/ip4/172.24.") ||
-		strings.Contains(addrStr, "/ip4/172.25.") ||
-		strings.Contains(addrStr, "/ip4/172.26.") ||
-		strings.Contains(addrStr, "/ip4/172.27.") ||
-		strings.Contains(addrStr, "/ip4/172.28.") ||
-		strings.Contains(addrStr, "/ip4/172.29.") ||
-		strings.Contains(addrStr, "/ip4/172.30.") ||
-		strings.Contains(addrStr, "/ip4/172.31.") ||
-		strings.Contains(addrStr, "/ip6/::1") ||
-		strings.Contains(addrStr, "/ip6/fc00:") ||
-		strings.Contains(addrStr, "/ip6/fe80:") {
+	var ipStr string
+	if i := strings.Index(addrStr, "/ip4/"); i >= 0 {
+		rest := addrStr[i+len("/ip4/"):]
+		if j := strings.Index(rest, "/"); j >= 0 {
+			rest = rest[:j]
+		}
+		ipStr = rest
+	} else if i := strings.Index(addrStr, "/ip6/"); i >= 0 {
+		rest := addrStr[i+len("/ip6/"):]
+		if j := strings.Index(rest, "/"); j >= 0 {
+			rest = rest[:j]
+		}
+		ipStr = rest
+	} else {
 		return false
+	}
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+		return false
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		// CGNAT 100.64.0.0/10 (RFC 6598): shared address space behind NAT/VPN
+		// overlays, not routable as a public endpoint.
+		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+			return false
+		}
 	}
 	return true
 }

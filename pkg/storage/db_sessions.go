@@ -290,8 +290,21 @@ func ensureArchiveCapacity(executor sqlExecutor, peerID string) error {
 	if err := queryRowFrom(executor, `SELECT COUNT(*) FROM session_epochs WHERE peer_id=?`, peerID).Scan(&count); err != nil {
 		return err
 	}
-	if count >= maxArchivedSessions {
-		return ErrSessionCapacity
+	if count < maxArchivedSessions {
+		return nil
+	}
+	// Evict the oldest archived epochs to make room instead of rejecting the
+	// handshake. The previous behavior returned ErrSessionCapacity, which
+	// wedged the peer permanently: every future X3DH handshake failed while
+	// the initiator kept a live session, so message exchange could never
+	// recover until a manual session reset. Dropping the oldest archive only
+	// limits decryption of very old out-of-order messages, which is the
+	// bounded loss this cap was always meant to trade away.
+	excess := count - maxArchivedSessions + 1
+	if _, err := executor.Exec(`DELETE FROM session_epochs WHERE rowid IN (
+		SELECT rowid FROM session_epochs WHERE peer_id=?
+		ORDER BY archived_at ASC, rowid ASC LIMIT ?)`, peerID, excess); err != nil {
+		return err
 	}
 	return nil
 }

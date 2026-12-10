@@ -268,7 +268,7 @@ func TestDoubleRatchetAlternatingRotation(t *testing.T) {
 	// Kita buat key pair baru untuk Alice dan kirim ke Bob.
 	aliceNewPriv, aliceNewPub, err := GenerateEphemeralKeypair()
 	require.NoError(t, err)
-	
+
 	// Kita buat session state baru secara manual di mana Alice menggunakan key pair baru
 	aliceSession.LocalRatchetPrivkey = aliceNewPriv
 	aliceSession.LocalRatchetPubkey = aliceNewPub

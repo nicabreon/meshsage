@@ -3,6 +3,7 @@ package protocol
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/nicabreon/meshsage/pkg/logger"
 	corenet "github.com/nicabreon/meshsage/pkg/network"
+	corestore "github.com/nicabreon/meshsage/pkg/storage"
 )
 
 var (
@@ -31,6 +33,9 @@ const (
 	NotifyProtocolID         = "/p2p-core/notify/1.0.0"
 	MaxMessageSize           = 1024 * 1024
 	MaxHybridQuota           = 50 * 1024 * 1024
+	// MaxMailboxMessagesPerCoord lives in pkg/storage: the cap is enforced
+	// inside SaveMailboxMessage so every write path (relay STORE, client-side
+	// stores, cluster replication) is bounded, not just the STORE handler.
 )
 
 func SetupMailbox(h host.Host, isClientOnly bool) {
@@ -38,6 +43,35 @@ func SetupMailbox(h host.Host, isClientOnly bool) {
 	h.SetStreamHandler(protocol.ID(MailboxProtocolID), func(s network.Stream) {
 		handleMailboxStream(h, s)
 	})
+
+	// Retention janitor: expired rows and over-quota relays previously grew
+	// forever because CleanupExpiredMessages/EvictOldestMessages had no caller.
+	// Long-running relays are exactly where this leaks.
+	go func() {
+		ticker := time.NewTicker(10 * time.Minute)
+		defer ticker.Stop()
+		for range ticker.C {
+			if err := corestore.CleanupExpiredMessages(); err != nil {
+				logger.Warn().Err(err).Msg("Mailbox retention: failed to clean expired messages")
+			}
+			if err := corestore.CleanupProcessedTables(7); err != nil {
+				logger.Warn().Err(err).Msg("Mailbox retention: failed to clean processed tables")
+			}
+			if usage, err := corestore.GetMailboxUsage(); err == nil && usage > MaxHybridQuota {
+				logger.Warn().Int64("usage", usage).Int64("quota", MaxHybridQuota).Msg("Mailbox retention: over global quota, evicting oldest messages")
+				if err := corestore.EvictOldestMessages(MaxHybridQuota * 9 / 10); err != nil {
+					logger.Warn().Err(err).Msg("Mailbox retention: failed to evict oldest messages")
+				}
+			}
+			// Pending-delivery recovery worker: staged plaintexts whose
+			// delivery failed (handler/store failure, crash between commit and
+			// completion) must be re-dispatched automatically, or they stay
+			// stranded once the relay copy is gone.
+			if err := RecoverPendingDeliveries(context.Background(), h); err != nil && !errors.Is(err, context.Canceled) {
+				logger.Warn().Err(err).Msg("Mailbox retention: pending delivery recovery failed")
+			}
+		}
+	}()
 
 	actAsRelay := !isClientOnly && !corenet.IsNetworkWeak
 	logger.Info().Bool("actAsRelay", actAsRelay).Msg("Mailbox service decision")

@@ -236,7 +236,11 @@ func TestSkippedKeyIsRetainedOnInvalidPayload(t *testing.T) {
 	key := bytes.Repeat([]byte{4}, 32)
 	require.NoError(t, store.SaveSkippedKey(sender.String(), ratchetPub, 7, key))
 	makeWire := func(signature string) string {
-		payload, err := json.Marshal(MessageEnvelope{ID: "skipped-test", Type: MsgTypeText, Content: "hello", Signature: signature})
+		env := MessageEnvelope{ID: "skipped-test", Type: MsgTypeText, Content: "hello", Signature: signature}
+		// Real senders always mine PoW before transmitting (SendMessage mines
+		// 16), so the test envelope must satisfy the receiver's content floor.
+		env.MinePoW(16)
+		payload, err := json.Marshal(env)
 		require.NoError(t, err)
 		ciphertext, err := corecrypto.EncryptMessage(key, string(payload))
 		require.NoError(t, err)

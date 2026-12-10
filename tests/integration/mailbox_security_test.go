@@ -33,7 +33,7 @@ func mailboxFixture(t *testing.T) (context.Context, host.Host, host.Host) {
 	client, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.Close() })
-	corenet.IsClientOnly = false
+	corenet.SetIsClientOnly(false)
 	corenet.IsNetworkWeak = false
 	protocol.SetupMailbox(relay, false)
 	require.NoError(t, client.Connect(ctx, peer.AddrInfo{ID: relay.ID(), Addrs: relay.Addrs()}))

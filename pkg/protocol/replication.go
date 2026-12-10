@@ -192,7 +192,7 @@ func SetupClusterSync(ctx context.Context, h host.Host, key []byte) error {
 	if h == nil {
 		return fmt.Errorf("cluster sync host is unavailable")
 	}
-	if !corenet.IsDedicated || corenet.IsClientOnly {
+	if !corenet.IsDedicated || corenet.IsClientOnly() {
 		return fmt.Errorf("cluster sync is restricted to dedicated infrastructure relays")
 	}
 	if !validClusterKey(key) {

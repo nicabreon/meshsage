@@ -67,7 +67,7 @@ func TestLegacySessionArchiveMigratesSkippedKeysEncryptedAndSurvivesReopen(t *te
 	}
 }
 
-func TestReceiveArchiveCapacityFailureRollsBackHandshake(t *testing.T) {
+func TestReceiveArchiveCapacityEvictsOldestArchive(t *testing.T) {
 	initCorrectnessDB(t)
 	if err := SaveSessionState(epochSession("peer", "active-0", "root-0")); err != nil {
 		t.Fatal(err)
@@ -77,28 +77,36 @@ func TestReceiveArchiveCapacityFailureRollsBackHandshake(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Overflow handshake: the archive is already at cap, so the oldest epoch
+	// must be evicted instead of rejecting the handshake (which used to wedge
+	// the peer until a manual reset).
+	var oldest string
+	if err := DB.QueryRow(`SELECT epoch_id FROM session_epochs WHERE peer_id='peer' ORDER BY archived_at ASC, rowid ASC LIMIT 1`).Scan(&oldest); err != nil {
+		t.Fatal(err)
+	}
 	if err := SavePreKey("local", "handshake-prekey", "pub", "prekey-private", "sig"); err != nil {
 		t.Fatal(err)
 	}
 	commit := ReceiveCommit{EnvelopeHash: "capacity-envelope", PeerID: "peer", Plaintext: "authenticated",
 		Session: ptrSession(epochSession("peer", "overflow", "overflow-root")), NewSession: true, ActivateSession: true,
 		SessionEpochID: "overflow", ConsumePreKeyID: "handshake-prekey"}
-	if err := CommitReceivedEnvelope(commit); !errors.Is(err, ErrSessionCapacity) {
-		t.Fatalf("expected capacity error, got %v", err)
+	if err := CommitReceivedEnvelope(commit); err != nil {
+		t.Fatalf("overflow handshake should succeed via eviction, got %v", err)
 	}
 	state, err := LoadSessionState("peer")
-	if err != nil || state.EpochID != "active-3" || state.RootKey != "root-3" {
-		t.Fatalf("active session changed on rejected handshake: %+v err=%v", state, err)
+	if err != nil || state.EpochID != "overflow" || state.RootKey != "overflow-root" {
+		t.Fatalf("active session not replaced by handshake: %+v err=%v", state, err)
 	}
-	if key, err := FindPrivateKeyByID("handshake-prekey"); err != nil || key != "prekey-private" {
-		t.Fatalf("prekey consumed on rejected handshake: %q %v", key, err)
-	}
-	if _, err := LoadPendingReceivedEnvelope("capacity-envelope"); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("pending plaintext survived rejected handshake: %v", err)
+	if _, err := FindPrivateKeyByID("handshake-prekey"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("prekey not consumed by accepted handshake: %v", err)
 	}
 	var archived int
 	if err := DB.QueryRow(`SELECT COUNT(*) FROM session_epochs WHERE peer_id='peer'`).Scan(&archived); err != nil || archived != maxArchivedSessions {
 		t.Fatalf("archive count=%d err=%v", archived, err)
+	}
+	var exists int
+	if err := DB.QueryRow(`SELECT 1 FROM session_epochs WHERE peer_id='peer' AND epoch_id=?`, oldest).Scan(&exists); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("oldest archive %q not evicted: %v", oldest, err)
 	}
 }
 

@@ -117,37 +117,41 @@ func TestPeerLatencyStopsOnCancellation(t *testing.T) {
 }
 
 func TestRelayModeHonorsConfiguredLatencyThreshold(t *testing.T) {
-	previousClient, previousDedicated, previousForced, previousThreshold := IsClientOnly, IsDedicated, ForceClientOnly, MaxLatencyThreshold
+	previousClient, previousDedicated, previousForced, previousThreshold := IsClientOnly(), IsDedicated, ForceClientOnly(), MaxLatencyThreshold
 	t.Cleanup(func() {
-		IsClientOnly, IsDedicated, ForceClientOnly, MaxLatencyThreshold = previousClient, previousDedicated, previousForced, previousThreshold
+		IsDedicated, MaxLatencyThreshold = previousDedicated, previousThreshold
+		SetIsClientOnly(previousClient)
+		SetForceClientOnly(previousForced)
 	})
-	IsClientOnly, IsDedicated, ForceClientOnly = false, false, false
+	IsDedicated = false
+	SetIsClientOnly(false)
+	SetForceClientOnly(false)
 	MaxLatencyThreshold = time.Second
 	updateRelayMode(700 * time.Millisecond)
-	if IsClientOnly {
+	if IsClientOnly() {
 		t.Fatal("ignored configured latency threshold")
 	}
 	updateRelayMode(1100 * time.Millisecond)
-	if !IsClientOnly {
+	if !IsClientOnly() {
 		t.Fatal("poor connection did not disable relaying")
 	}
-	ForceClientOnly = true
+	SetForceClientOnly(true)
 	updateRelayMode(100 * time.Millisecond)
-	if !IsClientOnly {
+	if !IsClientOnly() {
 		t.Fatal("monitor overrode forced client mode")
 	}
-	ForceClientOnly = false
+	SetForceClientOnly(false)
 	updateRelayMode(500 * time.Millisecond)
-	if !IsClientOnly {
+	if !IsClientOnly() {
 		t.Fatal("monitor did not preserve recovery hysteresis")
 	}
 	updateRelayMode(350 * time.Millisecond)
-	if IsClientOnly {
+	if IsClientOnly() {
 		t.Fatal("good connection did not restore relaying")
 	}
 	IsDedicated = true
 	updateRelayMode(2 * time.Second)
-	if IsClientOnly {
+	if IsClientOnly() {
 		t.Fatal("a slow peer permanently demoted a dedicated relay")
 	}
 }

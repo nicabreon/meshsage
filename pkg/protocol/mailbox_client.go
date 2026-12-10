@@ -29,6 +29,19 @@ type SignedMailboxEnvelope struct {
 	Signature string `json:"signature"`   // Base64 signature of the payload
 	PoWNonce  uint64 `json:"w,omitempty"` // PoW Nonce
 	PoWDiff   int    `json:"d,omitempty"` // PoW Difficulty
+	// To/ToSig bind the envelope to its intended recipient so a copy cannot be
+	// re-stored at another peer's mailbox coordinate. Optional for backward
+	// compatibility: older clients ignore unknown fields, and envelopes from
+	// older senders carry neither field.
+	To    string `json:"to,omitempty"`
+	ToSig string `json:"tsig,omitempty"`
+}
+
+const mailboxRecipientDomain = "meshsage-mailbox-recipient-v1"
+
+func mailboxRecipientMessage(recipient, payload string) []byte {
+	sum := sha256.Sum256([]byte(payload))
+	return []byte(fmt.Sprintf("%s\x00%s\x00%x", mailboxRecipientDomain, recipient, sum))
 }
 
 // CalculateBaseHash calculates the baseline envelope hash used for PoW mining/verification
@@ -61,7 +74,14 @@ func (env *SignedMailboxEnvelope) VerifyPoW() bool {
 }
 
 // WrapEnvelopeWithSignature signs the payload with the host's private key and marshals it into a SignedMailboxEnvelope JSON.
+// The result is not bound to a recipient; use WrapEnvelopeForRecipient for real sends.
 func WrapEnvelopeWithSignature(privKey crypto.PrivKey, payload string) (string, error) {
+	return WrapEnvelopeForRecipient(privKey, payload, "")
+}
+
+// WrapEnvelopeForRecipient is WrapEnvelopeWithSignature plus a signed binding
+// to the recipient peer ID (when non-empty).
+func WrapEnvelopeForRecipient(privKey crypto.PrivKey, payload string, recipient peer.ID) (string, error) {
 	if privKey == nil || len(payload) > MaxMessageSize {
 		return "", fmt.Errorf("invalid signing key or oversized payload")
 	}
@@ -72,6 +92,14 @@ func WrapEnvelopeWithSignature(privKey crypto.PrivKey, payload string) (string, 
 	env := SignedMailboxEnvelope{
 		Payload:   payload,
 		Signature: base64.StdEncoding.EncodeToString(sig),
+	}
+	if recipient != "" {
+		toSig, err := privKey.Sign(mailboxRecipientMessage(recipient.String(), payload))
+		if err != nil {
+			return "", err
+		}
+		env.To = recipient.String()
+		env.ToSig = base64.StdEncoding.EncodeToString(toSig)
 	}
 	// Mine PoW
 	env.MinePoW(16) // DefaultMailboxPoWDifficulty
@@ -84,35 +112,77 @@ func WrapEnvelopeWithSignature(privKey crypto.PrivKey, payload string) (string, 
 }
 
 // VerifySignedEnvelope verifies the envelope signature using the sender's public key and returns the decrypted payload.
+// It does not check the recipient binding; see VerifySignedEnvelopeFor.
 func VerifySignedEnvelope(envelopeStr string, senderPubKey crypto.PubKey) (string, error) {
+	payload, _, err := verifySignedEnvelope(envelopeStr, senderPubKey, "")
+	return payload, err
+}
+
+// VerifySignedEnvelopeFor verifies the envelope and, when it carries a
+// recipient binding, that it was addressed to self. bound reports whether the
+// envelope was recipient-bound (false for envelopes from older senders).
+// A bound envelope addressed to anyone else is rejected.
+func VerifySignedEnvelopeFor(envelopeStr string, senderPubKey crypto.PubKey, self peer.ID) (payload string, bound bool, err error) {
+	if self == "" {
+		return "", false, fmt.Errorf("missing local peer ID")
+	}
+	return verifySignedEnvelope(envelopeStr, senderPubKey, self)
+}
+
+func verifySignedEnvelope(envelopeStr string, senderPubKey crypto.PubKey, self peer.ID) (string, bool, error) {
+	payload, env, err := verifySignedEnvelopeBase(envelopeStr, senderPubKey)
+	if err != nil {
+		return "", false, err
+	}
+	if env.To == "" && env.ToSig == "" {
+		return payload, false, nil
+	}
+	if self == "" {
+		return payload, false, nil
+	}
+	if env.To != self.String() {
+		return "", false, fmt.Errorf("envelope addressed to a different recipient")
+	}
+	toSig, err := base64.StdEncoding.DecodeString(env.ToSig)
+	if err != nil {
+		return "", false, fmt.Errorf("invalid recipient signature base64: %w", err)
+	}
+	ok, err := senderPubKey.Verify(mailboxRecipientMessage(env.To, env.Payload), toSig)
+	if err != nil || !ok {
+		return "", false, fmt.Errorf("invalid recipient signature")
+	}
+	return payload, true, nil
+}
+
+func verifySignedEnvelopeBase(envelopeStr string, senderPubKey crypto.PubKey) (string, SignedMailboxEnvelope, error) {
 	var env SignedMailboxEnvelope
 	if senderPubKey == nil {
-		return "", fmt.Errorf("missing sender public key")
+		return "", env, fmt.Errorf("missing sender public key")
 	}
 	if len(envelopeStr) > MaxMessageSize {
-		return "", fmt.Errorf("envelope too large")
+		return "", env, fmt.Errorf("envelope too large")
 	}
 	if err := decodeSingleJSON([]byte(envelopeStr), &env); err != nil {
-		return "", fmt.Errorf("invalid envelope JSON: %w", err)
+		return "", env, fmt.Errorf("invalid envelope JSON: %w", err)
 	}
 	sigBytes, err := base64.StdEncoding.DecodeString(env.Signature)
 	if err != nil {
-		return "", fmt.Errorf("invalid signature base64: %w", err)
+		return "", env, fmt.Errorf("invalid signature base64: %w", err)
 	}
 	valid, err := senderPubKey.Verify([]byte(env.Payload), sigBytes)
 	if err != nil || !valid {
-		return "", fmt.Errorf("invalid signature")
+		return "", env, fmt.Errorf("invalid signature")
 	}
 
 	// Verify PoW
 	if env.PoWDiff < 16 || env.PoWDiff > 256 {
-		return "", fmt.Errorf("insufficient Proof of Work difficulty (%d < 16)", env.PoWDiff)
+		return "", env, fmt.Errorf("insufficient Proof of Work difficulty (%d < 16)", env.PoWDiff)
 	}
 	if !env.VerifyPoW() {
-		return "", fmt.Errorf("invalid Proof of Work")
+		return "", env, fmt.Errorf("invalid Proof of Work")
 	}
 
-	return env.Payload, nil
+	return env.Payload, env, nil
 }
 
 func StoreOfflineMessage(ctx context.Context, h host.Host, targetID peer.ID, senderPubkeyB64, payloadB64 string) error {
@@ -373,6 +443,37 @@ func releaseMailboxFetch(relayID peer.ID, owner uint64) bool {
 	return true
 }
 
+// mailboxPoisonFailures counts consecutive processing failures per message
+// hash so a permanently broken envelope can neither wedge cursor advance
+// forever nor leak storage on the relay.
+var mailboxPoisonFailures sync.Map
+
+// maxMailboxPoisonRetries is how many fetch cycles an envelope may fail to
+// process before it is acknowledged-and-dropped (relay purge) instead of
+// blocking the cursor.
+const maxMailboxPoisonRetries = 3
+
+// mailboxPoisonExceeded increments the consecutive-failure counter for msgHash
+// and reports whether the envelope has now exceeded maxMailboxPoisonRetries,
+// in which case the caller should acknowledge it so the ACK-gated cursor can
+// advance past it. Used for both post-fetch processing failures and rows that
+// fail earlier (payload/public-key decode, signature verification) — the
+// latter previously wedged the cursor prefix forever.
+func mailboxPoisonExceeded(msgHash string) bool {
+	failures := 1
+	if v, ok := mailboxPoisonFailures.Load(msgHash); ok {
+		if n, isInt := v.(int); isInt {
+			failures = n + 1
+		}
+	}
+	if failures >= maxMailboxPoisonRetries {
+		mailboxPoisonFailures.Delete(msgHash)
+		return true
+	}
+	mailboxPoisonFailures.Store(msgHash, failures)
+	return false
+}
+
 func fetchMailboxPage(ctx context.Context, h host.Host, relayID peer.ID, privKey crypto.PrivKey) bool {
 	coord := GetMailboxCoordinate(h.ID())
 	logger.Debug().Str("coord", coord).Str("peerID", relayID.String()).Msg("Starting mailbox fetch")
@@ -406,6 +507,7 @@ func fetchMailboxPage(ctx context.Context, h host.Host, relayID peer.ID, privKey
 		senderID peer.ID
 		payload  string
 		msgHash  string
+		rowID    int64 // 0 when the relay reply is unpaged
 	}
 	var fetched []fetchedEnvelope
 	foundCount := 0
@@ -414,6 +516,14 @@ func fetchMailboxPage(ctx context.Context, h host.Host, relayID peer.ID, privKey
 	var pageLastID int64
 	var nextCursor int64
 	pagedResponse := false
+	var pageRows []int64 // ascending row IDs delivered on this page
+	processedRowIDs := make(map[int64]bool)
+	// pageHasUnprocessed marks rows this fetch could not process itself —
+	// currently rows claimed in-flight by a concurrent fetch. They must gate
+	// the ACK-gated cursor advance just like failed rows, or the durable
+	// cursor could jump past an unprocessed message (reproduced as cursor
+	// advancing with an ACK_NONE reply).
+	pageHasUnprocessed := false
 
 	for lineCount := 0; lineCount <= 200; lineCount++ {
 		_ = s.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -458,25 +568,30 @@ func fetchMailboxPage(ctx context.Context, h host.Host, relayID peer.ID, privKey
 			logger.Warn().Str("line", line).Msg("Mailbox fetch: ignored invalid/malformed response line from relay")
 			continue
 		}
+		var rowID int64
 		if len(parts) == 5 {
-			rowID, parseErr := strconv.ParseInt(parts[4], 10, 64)
-			if parseErr != nil || rowID <= pageLastID {
+			parseID, parseErr := strconv.ParseInt(parts[4], 10, 64)
+			if parseErr != nil || parseID <= pageLastID {
 				logger.Warn().Str("line", line).Msg("Mailbox fetch: invalid or unordered mailbox row ID")
 				break
 			}
-			pageLastID = rowID
+			rowID = parseID
+			pageLastID = parseID
+			pageRows = append(pageRows, parseID)
 		}
 
 		msgHash := parts[1]
 		// Check in-memory cache first (already marked true)
 		if statusVal, loaded := processedMailboxMessages.Load(msgHash); loaded && statusVal == true {
 			acknowledged = append(acknowledged, msgHash)
+			processedRowIDs[rowID] = true
 			logger.Info().Str("hash", msgHash).Msg("Mailbox fetch: Message already processed (in-memory), skipping duplicate")
 			continue
 		}
 		// Check persistent database cache
 		if corestore.IsMailboxMessageProcessed(msgHash) {
 			acknowledged = append(acknowledged, msgHash)
+			processedRowIDs[rowID] = true
 			processedMailboxMessages.Store(msgHash, true) // cache it
 			logger.Info().Str("hash", msgHash).Msg("Mailbox fetch: Message already processed (DB), skipping duplicate")
 
@@ -523,6 +638,10 @@ func fetchMailboxPage(ctx context.Context, h host.Host, relayID peer.ID, privKey
 		status, loaded := processedMailboxMessages.LoadOrStore(msgHash, "processing")
 		if loaded {
 			logger.Info().Str("hash", msgHash).Interface("status", status).Msg("Mailbox fetch: Message already in-flight or processed, skipping duplicate")
+			// Another fetch owns this message right now. From this fetch's
+			// perspective the row is NOT processed: it must neither be
+			// acknowledged nor enter the cursor advance prefix.
+			pageHasUnprocessed = true
 			continue
 		}
 
@@ -533,6 +652,18 @@ func fetchMailboxPage(ctx context.Context, h host.Host, relayID peer.ID, privKey
 		if errDecPayload != nil {
 			logger.Error().Err(errDecPayload).Str("hash", msgHash).Msg("Mailbox fetch: failed to decode payload base64, skipping message")
 			processedMailboxMessages.Delete(msgHash)
+			// A permanently undecodable envelope must not wedge the ACK-gated
+			// cursor forever: acknowledge it once it exceeds the retry budget.
+			// Until the budget is exhausted the row is unprocessed — the cursor
+			// must not advance past it (first-attempt reproductions jumped the
+			// cursor with ACK_NONE otherwise).
+			if mailboxPoisonExceeded(msgHash) {
+				logger.Error().Str("hash", msgHash).Msg("Mailbox fetch: undecodable envelope exceeded retry budget; acknowledging to unblock the cursor")
+				acknowledged = append(acknowledged, msgHash)
+				processedRowIDs[rowID] = true
+			} else {
+				pageHasUnprocessed = true
+			}
 			continue
 		}
 
@@ -564,16 +695,39 @@ func fetchMailboxPage(ctx context.Context, h host.Host, relayID peer.ID, privKey
 		if senderID == "" {
 			logger.Error().Str("hash", msgHash).Msg("Mailbox fetch: could not derive senderID, skipping message")
 			processedMailboxMessages.Delete(msgHash)
+			if mailboxPoisonExceeded(msgHash) {
+				logger.Error().Str("hash", msgHash).Msg("Mailbox fetch: sender derivation failure exceeded retry budget; acknowledging to unblock the cursor")
+				acknowledged = append(acknowledged, msgHash)
+				processedRowIDs[rowID] = true
+			} else {
+				pageHasUnprocessed = true
+			}
 			continue
 		}
 
 		pub, pubErr := senderPublicKey(h, senderID)
 		if pubErr != nil {
 			processedMailboxMessages.Delete(msgHash)
+			// The sender key may simply not be known yet (transient), so the
+			// retry budget applies before giving up and acknowledging.
+			if mailboxPoisonExceeded(msgHash) {
+				logger.Error().Err(pubErr).Str("hash", msgHash).Msg("Mailbox fetch: sender key unavailable beyond retry budget; acknowledging to unblock the cursor")
+				acknowledged = append(acknowledged, msgHash)
+				processedRowIDs[rowID] = true
+			} else {
+				pageHasUnprocessed = true
+			}
 			continue
 		}
 		if _, err := VerifySignedEnvelope(string(payload), pub); err != nil {
 			processedMailboxMessages.Delete(msgHash)
+			if mailboxPoisonExceeded(msgHash) {
+				logger.Error().Err(err).Str("hash", msgHash).Msg("Mailbox fetch: signature verification failure exceeded retry budget; acknowledging to unblock the cursor")
+				acknowledged = append(acknowledged, msgHash)
+				processedRowIDs[rowID] = true
+			} else {
+				pageHasUnprocessed = true
+			}
 			continue
 		}
 		foundCount++
@@ -581,6 +735,7 @@ func fetchMailboxPage(ctx context.Context, h host.Host, relayID peer.ID, privKey
 			senderID: senderID,
 			payload:  string(payload),
 			msgHash:  msgHash,
+			rowID:    rowID,
 		})
 	}
 
@@ -597,17 +752,81 @@ func fetchMailboxPage(ctx context.Context, h host.Host, relayID peer.ID, privKey
 		return false
 	})
 
+	allProcessed := true
 	for _, msg := range fetched {
 		if ProcessSecureEnvelope(ctx, h, msg.senderID, msg.payload, msg.msgHash) {
 			acknowledged = append(acknowledged, msg.msgHash)
+			processedRowIDs[msg.rowID] = true
+			mailboxPoisonFailures.Delete(msg.msgHash)
+			continue
 		}
+		// Processing failed. Retry on later fetches, but after
+		// maxMailboxPoisonRetries give up and ACK so a permanently broken
+		// envelope can neither wedge cursor advance nor bloat the relay.
+		failures := 1
+		if v, ok := mailboxPoisonFailures.Load(msg.msgHash); ok {
+			if n, isInt := v.(int); isInt {
+				failures = n + 1
+			}
+		}
+		if failures >= maxMailboxPoisonRetries {
+			// Before giving up, check whether a staged plaintext is waiting:
+			// CommitReceivedEnvelope succeeded but delivery to the app failed
+			// (transient store failure). ACKing here would purge the relay
+			// copy while the pending row has no automatic recovery path —
+			// reproduced as "0 messages delivered, 1 pending stranded". The
+			// staged rows are keyed by receiveEnvelopeHash, NOT the relay's
+			// msgHash — looking up the wrong namespace silently disabled this
+			// guard. Leave the row unacknowledged: later fetches retry the
+			// staged delivery, and the pending-delivery recovery worker
+			// completes it even if the relay copy disappears.
+			envHash := receiveEnvelopeHash(msg.senderID, h.ID(), msg.payload)
+			if pending, perr := corestore.PendingReceivedEnvelopeExists(envHash); perr == nil && pending {
+				logger.Warn().Str("hash", msg.msgHash).Int("attempts", failures).Msg("Mailbox fetch: staged pending plaintext not yet delivered; keeping envelope for retry instead of acknowledging")
+				mailboxPoisonFailures.Delete(msg.msgHash)
+				continue
+			}
+			logger.Error().Str("hash", msg.msgHash).Int("attempts", failures).Msg("Mailbox fetch: envelope failed to process repeatedly; acknowledging to unblock the cursor")
+			acknowledged = append(acknowledged, msg.msgHash)
+			processedRowIDs[msg.rowID] = true
+			mailboxPoisonFailures.Delete(msg.msgHash)
+			continue
+		}
+		mailboxPoisonFailures.Store(msg.msgHash, failures)
+		allProcessed = false
 	}
 	cursorSaved := false
 	if completed && pagedResponse {
-		if err := corestore.SaveMailboxFetchCursor(coord, relayID.String(), nextCursor); err != nil {
-			logger.Warn().Err(err).Str("peerID", relayID.String()).Int64("cursor", nextCursor).Msg("Mailbox fetch: failed to persist pagination cursor")
-		} else {
-			cursorSaved = true
+		saveCursor := nextCursor
+		if !allProcessed || pageHasUnprocessed {
+			// ACK-gated advance: move the durable cursor only past a prefix of
+			// rows that all processed. The old code jumped straight to
+			// nextCursor, so any message whose processing failed became
+			// unreachable (row IDs are strictly increasing) while it stayed on
+			// the relay forever. Rows skipped as in-flight by a concurrent
+			// fetch count as unprocessed here too — otherwise the cursor
+			// could jump past a message nobody had processed (reproduced as
+			// cursor=1 with ACK_NONE).
+			saveCursor = 0
+			for _, id := range pageRows {
+				if !processedRowIDs[id] {
+					break
+				}
+				saveCursor = id
+			}
+			if saveCursor <= cursor {
+				logger.Warn().Str("peerID", relayID.String()).Int64("cursor", cursor).Msg("Mailbox fetch: no contiguous progress this page; cursor not advanced")
+				saveCursor = 0
+			} else {
+				logger.Warn().Str("peerID", relayID.String()).Int64("from", nextCursor).Int64("to", saveCursor).Msg("Mailbox fetch: advancing cursor only past successfully processed rows")
+			}
+		}
+		if saveCursor > cursor {
+			if err := corestore.SaveMailboxFetchCursor(coord, relayID.String(), saveCursor); err != nil {
+				logger.Warn().Err(err).Str("peerID", relayID.String()).Int64("cursor", saveCursor).Msg("Mailbox fetch: failed to persist pagination cursor")
+			} else {
+				cursorSaved = true
+			}
 		}
 	}
 	if completed {
@@ -620,5 +839,5 @@ func fetchMailboxPage(ctx context.Context, h host.Host, relayID peer.ID, privKey
 			AddBytesSent(len(ack))
 		}
 	}
-	return completed && pagedResponse && cursorSaved && nextCursor > cursor
+	return completed && pagedResponse && cursorSaved
 }

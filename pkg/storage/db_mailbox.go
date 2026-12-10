@@ -16,14 +16,26 @@ type MailboxMessage struct {
 	Timestamp    string `json:"timestamp"`
 }
 
+// MaxMailboxMessagesPerCoord bounds how many messages one mailbox coordinate
+// may hold at once. STORE only proves the sender's identity, so without this
+// cap any sender set can pin unlimited storage on a victim's coordinate. The
+// cap is enforced inside SaveMailboxMessage so every write path is bounded.
+const MaxMailboxMessagesPerCoord = 500
+
 // SaveMailboxMessage stores an encrypted offline message for a recipient.
+// The per-coordinate quota is enforced here so EVERY write path (relay STORE,
+// client-side fallback stores, cluster replication) is capped — previously
+// only the relay STORE path called EnforceMailboxCoordQuota, letting
+// replication and client-side stores grow a coordinate without bound.
 func SaveMailboxMessage(msgHash, recipientID, senderPubkey, payload string) error {
 	if DB == nil {
 		return fmt.Errorf("database not initialized")
 	}
 	query := `INSERT OR IGNORE INTO mailbox (msg_hash, recipient_id, sender_pubkey, payload) VALUES (?, ?, ?, ?)`
-	_, err := DB.Exec(query, msgHash, recipientID, senderPubkey, payload)
-	return err
+	if _, err := DB.Exec(query, msgHash, recipientID, senderPubkey, payload); err != nil {
+		return err
+	}
+	return EnforceMailboxCoordQuota(recipientID, MaxMailboxMessagesPerCoord)
 }
 
 // DeleteMailboxMessageByHash removes a message from the cluster by its unique hash.
@@ -128,6 +140,24 @@ func EvictOldestMessages(targetUsage int64) error {
 		}
 	}
 	return nil
+}
+
+// EnforceMailboxCoordQuota keeps at most keep messages in one mailbox
+// coordinate, deleting the oldest rows first. Without this cap a coordinated
+// sender set can pin unlimited rows (and relay disk) on any victim's
+// coordinate, because STORE authorization only proves the sender's identity,
+// not the recipient's consent.
+func EnforceMailboxCoordQuota(recipientID string, keep int) error {
+	if DB == nil || keep <= 0 {
+		return nil
+	}
+	_, err := DB.Exec(`DELETE FROM mailbox WHERE rowid IN (
+		SELECT rowid FROM mailbox
+		WHERE recipient_id = ?
+		ORDER BY timestamp ASC, rowid ASC
+		LIMIT MAX((SELECT COUNT(*) FROM mailbox WHERE recipient_id = ?) - ?, 0)
+	)`, recipientID, recipientID, keep)
+	return err
 }
 
 // CleanupExpiredMessages removes messages from the mailbox that have passed their expires_at time.

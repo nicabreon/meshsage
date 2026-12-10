@@ -140,7 +140,12 @@ func processRatchetEnvelope(ctx context.Context, h host.Host, senderID peer.ID, 
 		}
 		ratchet, decodeErr := decodeStoredRatchet(stored)
 		if decodeErr != nil {
-			return false
+			// A corrupted or truncated archive row must not abort the whole
+			// candidate sweep: other archived epochs may still decrypt this
+			// message. The old `return false` here let one bad row permanently
+			// block delivery of every message the remaining epochs could have
+			// decrypted.
+			continue
 		}
 		if len(ratchet.RecvChainKey) == 0 {
 			ratchet.RecvChainKey = ratchet.RootKey

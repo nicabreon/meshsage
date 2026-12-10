@@ -45,7 +45,7 @@ func TestBinaryMessagingIntegration(t *testing.T) {
 	protocol.SetupPreKeyService(h2)
 
 	// Mock as relay to allow pre-key storage
-	corenet.IsClientOnly = false
+	corenet.SetIsClientOnly(false)
 
 	// 3. Connect them
 	h1.Peerstore().AddAddrs(h2.ID(), h2.Addrs(), time.Hour)
@@ -61,11 +61,11 @@ func TestAdaptiveRelayLogic(t *testing.T) {
 	defer corestore.DB.Close()
 
 	// Test Client Only mode
-	corenet.IsClientOnly = true
+	corenet.SetIsClientOnly(true)
 	assert.False(t, corenet.ShouldActAsRelay(), "Should NOT relay when IsClientOnly=true")
 
 	// Test weak network
-	corenet.IsClientOnly = false
+	corenet.SetIsClientOnly(false)
 	corenet.IsNetworkWeak = true
 	assert.False(t, corenet.ShouldActAsRelay(), "Should NOT relay when network is weak")
 
@@ -154,7 +154,7 @@ func TestMailboxRateLimiter(t *testing.T) {
 	defer hClient.Close()
 
 	// Daftarkan protocol Mailbox di Server
-	corenet.IsClientOnly = false // Supaya act as relay
+	corenet.SetIsClientOnly(false) // Supaya act as relay
 	corenet.IsNetworkWeak = false
 	protocol.SetupMailbox(hRelay, false)
 
@@ -241,7 +241,7 @@ func TestEndToEndMailboxAndSessionExpiration(t *testing.T) {
 	protocol.SetupMailbox(hBob, true)
 	protocol.SetupMailbox(hRelay, false) // Relay act as server
 
-	corenet.IsClientOnly = false
+	corenet.SetIsClientOnly(false)
 	corenet.IsNetworkWeak = false
 
 	// Hubungkan Alice dan Bob ke Relay
@@ -295,6 +295,9 @@ func TestEndToEndMailboxAndSessionExpiration(t *testing.T) {
 		Content:   "Halo Bob, ini pesan offline dari Alice!",
 		Timestamp: time.Now().UnixNano(),
 	}
+	// Real senders always mine PoW before transmitting (SendMessage mines 16),
+	// and the receiver now enforces the content floor for text messages.
+	msg1.MinePoW(16)
 	msg1Bytes, err := json.Marshal(msg1)
 	require.NoError(t, err)
 
@@ -467,7 +470,7 @@ func TestMailboxMessageSizeLimit(t *testing.T) {
 	require.NoError(t, err)
 	defer hClient.Close()
 
-	corenet.IsClientOnly = false
+	corenet.SetIsClientOnly(false)
 	protocol.SetupMailbox(hRelay, false)
 
 	hClient.Peerstore().AddAddrs(hRelay.ID(), hRelay.Addrs(), time.Hour)
@@ -543,7 +546,7 @@ func TestMailboxAntiSpamCheck(t *testing.T) {
 	require.NoError(t, err)
 	defer hClient.Close()
 
-	corenet.IsClientOnly = false
+	corenet.SetIsClientOnly(false)
 	protocol.SetupMailbox(hRelay, false)
 
 	hClient.Peerstore().AddAddrs(hRelay.ID(), hRelay.Addrs(), time.Hour)
@@ -594,14 +597,14 @@ func TestFCMTokenRegistrationEnd2End(t *testing.T) {
 	defer hRelay.Close()
 
 	// Setup PubSub on relay
-	corenet.IsClientOnly = false
+	corenet.SetIsClientOnly(false)
 	corenet.IsNetworkWeak = false
 	err = corenet.SetupPubSub(ctx, hRelay)
 	require.NoError(t, err)
 
 	// Join cluster sync GossipSub topic on relay
 	corenet.IsDedicated = true
-	corenet.IsClientOnly = false
+	corenet.SetIsClientOnly(false)
 	clusterKey := make([]byte, 32)
 	for i := range clusterKey {
 		clusterKey[i] = byte(i + 1)

@@ -43,6 +43,9 @@ func RemoveBlockMetadata(cidStr string) error {
 // Returns [totalSent, totalRecv, msgSent, msgRecv, handshakes, fileSent, fileRecv].
 func LoadNetworkStats() ([7]int64, error) {
 	var s [7]int64
+	if DB == nil {
+		return s, nil
+	}
 	err := DB.QueryRow(`
 		SELECT total_sent, total_recv, msg_sent, msg_recv, handshakes, file_sent, file_recv
 		FROM network_stats WHERE id = 1`).Scan(
@@ -52,6 +55,9 @@ func LoadNetworkStats() ([7]int64, error) {
 
 // SaveNetworkStats persists cumulative data usage counters to the database.
 func SaveNetworkStats(totalSent, totalRecv, msgSent, msgRecv, handshakes, fileSent, fileRecv int64) error {
+	if DB == nil {
+		return nil
+	}
 	_, err := DB.Exec(`
 		INSERT OR REPLACE INTO network_stats
 			(id, total_sent, total_recv, msg_sent, msg_recv, handshakes, file_sent, file_recv, last_updated)

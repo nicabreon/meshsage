@@ -14,7 +14,7 @@ var (
 
 func SetupDHT(ctx context.Context, h host.Host) (*dht.IpfsDHT, error) {
 	mode := dht.ModeAuto
-	if IsClientOnly {
+	if IsClientOnly() {
 		mode = dht.ModeClient
 	} else if IsDedicated {
 		mode = dht.ModeServer

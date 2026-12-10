@@ -117,7 +117,10 @@ func validClusterKey(key []byte) bool {
 	if allZero {
 		return false
 	}
-	for period := 1; period < len(key); period *= 2 {
+	// Reject keys whose bytes repeat with ANY period up to half the key
+	// length, not just powers of two (a 3-byte pattern tiled across the key
+	// is just as weak as a 4-byte one).
+	for period := 1; period <= len(key)/2; period++ {
 		repeated := true
 		for i := period; i < len(key); i++ {
 			if key[i] != key[i%period] {

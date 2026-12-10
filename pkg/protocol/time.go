@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -82,7 +83,15 @@ func SetupTimeService(h host.Host, isDedicated bool) {
 	})
 }
 
-// QueryNTP queries an NTP server and returns the absolute network time
+// maxNTPAdjust bounds the clock offset this runtime will ever apply from a
+// single NTP sample. Legitimate syncs differ by seconds; anything larger than
+// this bound comes from a spoofed, corrupted, or misbehaving response.
+const maxNTPAdjust = 48 * time.Hour
+
+// QueryNTP queries an NTP server and returns the absolute network time.
+// The response is validated for length, mode, leap indicator and stratum, and
+// the resulting wall-clock window is bounded so a short or spoofed UDP
+// datagram cannot shift the local clock by years.
 func QueryNTP(server string) (time.Time, error) {
 	conn, err := net.Dial("udp", server)
 	if err != nil {
@@ -100,8 +109,18 @@ func QueryNTP(server string) (time.Time, error) {
 	}
 
 	resp := make([]byte, 48)
-	if _, err := conn.Read(resp); err != nil {
+	n, err := conn.Read(resp)
+	if err != nil {
 		return time.Time{}, err
+	}
+	if n != len(resp) {
+		return time.Time{}, fmt.Errorf("short NTP response: %d of %d bytes", n, len(resp))
+	}
+	mode := resp[0] & 0x07
+	leap := resp[0] >> 6
+	stratum := resp[1]
+	if leap == 3 || stratum == 0 || mode != 4 {
+		return time.Time{}, fmt.Errorf("invalid NTP response (leap=%d stratum=%d mode=%d)", leap, stratum, mode)
 	}
 
 	sec := uint64(resp[40])<<24 | uint64(resp[41])<<16 | uint64(resp[42])<<8 | uint64(resp[43])
@@ -111,7 +130,11 @@ func QueryNTP(server string) (time.Time, error) {
 	unixSec := int64(sec - ntpEpochOffset)
 	nanosec := int64(frac * 1e9 >> 32)
 
-	return time.Unix(unixSec, nanosec), nil
+	t := time.Unix(unixSec, nanosec)
+	if t.Year() < 2020 || t.Year() > 2100 {
+		return time.Time{}, fmt.Errorf("NTP timestamp outside plausible range: %s", t.Format(time.RFC3339))
+	}
+	return t, nil
 }
 
 // StartNTPPeriodicSync periodically syncs the relay's offset using public NTP servers
@@ -125,8 +148,12 @@ func StartNTPPeriodicSync(ctx context.Context) {
 
 			if err == nil {
 				offset := t.Sub(time.Now())
-				SetVirtualTimeOffset(offset)
-				logger.Info().Str("offset", offset.String()).Msg("NTP SYNC: Successfully synced with NTP server")
+				if offset > maxNTPAdjust || offset < -maxNTPAdjust {
+					logger.Error().Str("offset", offset.String()).Msg("NTP SYNC: Offset beyond sanity bound, ignoring sample")
+				} else {
+					SetVirtualTimeOffset(offset)
+					logger.Info().Str("offset", offset.String()).Msg("NTP SYNC: Successfully synced with NTP server")
+				}
 			} else {
 				logger.Error().Err(err).Msg("NTP SYNC: Failed to sync with public NTP servers")
 			}
@@ -166,6 +193,13 @@ func SyncTimeWithRelays(ctx context.Context, h host.Host, seedIDs []peer.ID) {
 				return
 			}
 			defer s.Close()
+
+			// Bound the response read independently of the dial: a relay that
+			// accepts the stream and never answers must not wedge this probe
+			// (and the wg.Wait below) forever.
+			if err := s.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+				return
+			}
 
 			t1 := time.Now()
 			req := TimeRequest{

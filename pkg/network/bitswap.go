@@ -101,7 +101,37 @@ func NewFileDatastore(dir string) (*FileDatastore, error) {
 
 func (fs *FileDatastore) Put(ctx context.Context, key datastore.Key, value []byte) error {
 	path := filepath.Join(fs.dir, base32.StdEncoding.EncodeToString([]byte(key.String())))
-	return os.WriteFile(path, value, 0644)
+	// Write to a temp file in the same directory and rename atomically so a
+	// crash cannot leave a truncated block that Get serves with nil error.
+	tmp, err := os.CreateTemp(fs.dir, ".put-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(value); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Chmod(0644); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 func (fs *FileDatastore) Get(ctx context.Context, key datastore.Key) ([]byte, error) {

@@ -25,8 +25,9 @@ import (
 func blockchainSecurityFixture(t *testing.T) crypto.PrivKey {
 	t.Helper()
 	ShutdownBlockchain()
-	oldDedicated, oldClientOnly := corenet.IsDedicated, corenet.IsClientOnly
-	corenet.IsDedicated, corenet.IsClientOnly = true, false
+	oldDedicated, oldClientOnly := corenet.IsDedicated, corenet.IsClientOnly()
+	corenet.IsDedicated = true
+	corenet.SetIsClientOnly(false)
 	validatorMutex.Lock()
 	oldValidators := append([]string(nil), AuthorizedValidators...)
 	validatorMutex.Unlock()
@@ -47,7 +48,8 @@ func blockchainSecurityFixture(t *testing.T) crypto.PrivKey {
 	t.Cleanup(func() {
 		ShutdownBlockchain()
 		require.NoError(t, corestore.DB.Close())
-		corenet.IsDedicated, corenet.IsClientOnly = oldDedicated, oldClientOnly
+		corenet.IsDedicated = oldDedicated
+		corenet.SetIsClientOnly(oldClientOnly)
 		validatorMutex.Lock()
 		AuthorizedValidators = oldValidators
 		validatorMutex.Unlock()
@@ -194,7 +196,8 @@ func TestAliasProofRequiresCommittedInclusionAndLocalHeader(t *testing.T) {
 	forged.BlockHash = CalculateBlockHash(&forged.Header)
 	require.ErrorContains(t, verifyAliasProof(&forged, 0, forged.Transactions[0].Alias, tx.OwnerPeerID, tx.PubKeyBytesB64), "conflicts with verified local ledger")
 
-	corenet.IsDedicated, corenet.IsClientOnly = false, true
+	corenet.IsDedicated = false
+	corenet.SetIsClientOnly(true)
 	ShutdownBlockchain()
 	require.NoError(t, ReplayAllBlocks())
 	require.Equal(t, int64(0), latestBlockHeight)

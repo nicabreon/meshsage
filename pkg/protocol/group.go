@@ -44,6 +44,7 @@ var (
 	activeGroups      = make(map[string]*GroupSession)
 	groupsMutex       sync.Mutex
 	processedMessages = make(map[string]bool)
+	processedOrder    []string // FIFO of signatures for bounded eviction
 	processedMutex    sync.Mutex
 
 	// GREQ rate-limiting: prevent spamming key requests when many messages arrive
@@ -54,6 +55,16 @@ var (
 
 	groupOutboxWorkers  = make(map[string]*groupOutboxWorker)
 	groupOutboxWorkerMu sync.Mutex
+)
+
+const (
+	// maxProcessedEntries bounds the in-memory replay window; the oldest
+	// signature is evicted when it overflows instead of clearing the window.
+	maxProcessedEntries = 10000
+	// greqMaxEntries bounds the GREQ rate-limit map; greqMaxEntryAge clears
+	// stale entries on insert.
+	greqMaxEntries  = 512
+	greqMaxEntryAge = 10 * time.Minute
 )
 
 const groupOutboxRetryInterval = 20 * time.Second
@@ -71,6 +82,10 @@ type groupOutboxWorker struct {
 const (
 	pendingMsgTTL          = 5 * time.Minute
 	pendingMsgMaxPerSender = 20
+	// pendingMsgMaxTotal bounds buffered messages across all groups/senders;
+	// pendingMsgStaleBucket clears entries that were never flushed on insert.
+	pendingMsgMaxTotal    = 512
+	pendingMsgStaleBucket = 10 * time.Minute
 )
 
 type pendingGroupMsg struct {
@@ -113,6 +128,61 @@ func bufferPendingMessage(groupID, senderID string, msg pendingGroupMsg) {
 	}
 
 	pendingGroupMessages[groupID][senderID] = append(pruned, msg)
+
+	// Bound the buffer: clear entries older than pendingMsgStaleBucket, drop
+	// empty group/sender buckets, and evict the globally oldest entry while
+	// over pendingMsgMaxTotal so the maps cannot grow without limit.
+	total := 0
+	for gid, senders := range pendingGroupMessages {
+		for sid, msgs := range senders {
+			kept := msgs[:0]
+			for _, m := range msgs {
+				if now.Sub(m.receivedAt) < pendingMsgStaleBucket {
+					kept = append(kept, m)
+				}
+			}
+			if len(kept) == 0 {
+				delete(senders, sid)
+				continue
+			}
+			senders[sid] = kept
+			total += len(kept)
+		}
+		if len(senders) == 0 {
+			delete(pendingGroupMessages, gid)
+		}
+	}
+	for total > pendingMsgMaxTotal {
+		var (
+			oldestGID, oldestSID string
+			oldestTime           time.Time
+			found                bool
+		)
+		// Slices are ordered oldest→newest, so the head is each bucket's oldest.
+		for gid, senders := range pendingGroupMessages {
+			for sid, msgs := range senders {
+				if len(msgs) == 0 {
+					continue
+				}
+				if !found || msgs[0].receivedAt.Before(oldestTime) {
+					oldestGID, oldestSID, oldestTime, found = gid, sid, msgs[0].receivedAt, true
+				}
+			}
+		}
+		if !found {
+			break
+		}
+		msgs := pendingGroupMessages[oldestGID][oldestSID]
+		pendingGroupMessages[oldestGID][oldestSID] = append(msgs[:0], msgs[1:]...)
+		total--
+		if len(pendingGroupMessages[oldestGID][oldestSID]) == 0 {
+			delete(pendingGroupMessages[oldestGID], oldestSID)
+			if len(pendingGroupMessages[oldestGID]) == 0 {
+				delete(pendingGroupMessages, oldestGID)
+			}
+		}
+	}
+
 	logger.Debug().
 		Str("group", groupID).
 		Str("sender", FormatPeerID(senderID)).
@@ -161,10 +231,15 @@ func checkAndMarkProcessed(signature string) bool {
 	if processedMessages[signature] {
 		return true
 	}
-	if len(processedMessages) > 10000 {
-		processedMessages = make(map[string]bool)
+	// Bounded eviction: drop the oldest signature when the replay window is
+	// full so a burst cannot wholesale clear replay protection.
+	for len(processedMessages) >= maxProcessedEntries && len(processedOrder) > 0 {
+		oldest := processedOrder[0]
+		processedOrder = processedOrder[1:]
+		delete(processedMessages, oldest)
 	}
 	processedMessages[signature] = true
+	processedOrder = append(processedOrder, signature)
 	return false
 }
 
@@ -403,7 +478,26 @@ func shouldSendGREQ(groupID string) bool {
 			return false
 		}
 	}
-	greqLastSent[groupID] = time.Now()
+	// Bound the map: clear entries older than greqMaxEntryAge, then evict the
+	// oldest entries while over greqMaxEntries so it cannot grow without limit.
+	now := time.Now()
+	for id, ts := range greqLastSent {
+		if now.Sub(ts) > greqMaxEntryAge {
+			delete(greqLastSent, id)
+		}
+	}
+	for len(greqLastSent) >= greqMaxEntries {
+		var oldestID string
+		var oldest time.Time
+		first := true
+		for id, ts := range greqLastSent {
+			if first || ts.Before(oldest) {
+				oldestID, oldest, first = id, ts, false
+			}
+		}
+		delete(greqLastSent, oldestID)
+	}
+	greqLastSent[groupID] = now
 	return true
 }
 
@@ -591,7 +685,9 @@ func dispatchGroupMessage(ctx context.Context, session *GroupSession, groupID st
 		}
 		return false
 	}
-	msgID := fmt.Sprintf("gr-%x", sha256.Sum256([]byte(dedup)))[:16]
+	// Full 256-bit dedup ID: the msg_id TEXT column stores the complete hash,
+	// avoiding 52-bit truncation collisions in durable deduplication.
+	msgID := fmt.Sprintf("gr-%x", sha256.Sum256([]byte(dedup)))
 	if msgHash == "" {
 		msgHash = dedup
 	}
@@ -1161,6 +1257,10 @@ func drainGroupCommandOutbox(ctx context.Context, h host.Host, groupID string) e
 			return err
 		}
 		recipients = append(recipients, recipient)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
 	}
 	if err := rows.Close(); err != nil {
 		return err

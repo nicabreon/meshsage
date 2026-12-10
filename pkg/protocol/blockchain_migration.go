@@ -237,11 +237,23 @@ func tableColumns(q migrationQuerier, table string) (map[string]bool, error) {
 	return cols, rows.Err()
 }
 
+// migrationOptions folds variadic options left to right: a later option
+// overrides fields it sets (non-empty strings, true booleans) so every
+// element contributes instead of only the first being honored.
 func migrationOptions(options []LedgerMigrationOptions) LedgerMigrationOptions {
-	if len(options) == 0 {
-		return LedgerMigrationOptions{}
+	var merged LedgerMigrationOptions
+	for _, opts := range options {
+		if opts.DeduplicateSameOwner {
+			merged.DeduplicateSameOwner = true
+		}
+		if opts.ManifestPath != "" {
+			merged.ManifestPath = opts.ManifestPath
+		}
+		if opts.LegacyExportPath != "" {
+			merged.LegacyExportPath = opts.LegacyExportPath
+		}
 	}
-	return options[0]
+	return merged
 }
 
 func reconstructLegacy(rows []migrationRow, key crypto.PrivKey, authorized string, opts LedgerMigrationOptions) ([]Block, []storage.LedgerAlias, LedgerMigrationReport, error) {

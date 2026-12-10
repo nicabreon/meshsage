@@ -67,7 +67,14 @@ type Queue struct {
 	cond   *sync.Cond
 	events []string
 	closed bool
+	// lastDropWarn rate-limits the overflow warning to once per minute.
+	lastDropWarn time.Time
 }
+
+// maxQueuedEvents bounds events buffered while no Dart port is registered;
+// the oldest event is dropped on overflow so Push never blocks and the queue
+// cannot grow without limit.
+const maxQueuedEvents = 5000
 
 func NewQueue() *Queue {
 	q := &Queue{}
@@ -122,6 +129,16 @@ func (q *Queue) Push(event string) {
 			go removeFailedPorts(failed)
 		}
 	} else {
+		if len(q.events) >= maxQueuedEvents {
+			// No Dart port is consuming: drop the OLDEST event to stay bounded.
+			q.events = q.events[1:]
+			if time.Since(q.lastDropWarn) > time.Minute {
+				q.lastDropWarn = time.Now()
+				// Must NOT use logger here: the logger writes through EventWriter,
+				// which calls Push again and would re-acquire q.mu (deadlock).
+				fmt.Fprintf(os.Stderr, "[Go EventQueue] overflow: dropped oldest queued event (cap %d, no Dart port registered)\n", maxQueuedEvents)
+			}
+		}
 		q.events = append(q.events, event)
 		q.cond.Signal()
 	}
@@ -234,7 +251,9 @@ func isKnownChatPeer(peerID string) bool {
 // -----------------------------------------------------------------------------
 
 //export StartNode
-func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, enableRelayVal C.int) *C.char {
+func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, enableRelayVal C.int) (ret *C.char) {
+	defer RecoverFFIPanic("StartNode", &ret)
+
 	nodeLifecycleMu.Lock()
 	defer nodeLifecycleMu.Unlock()
 	stopNodeRuntime()
@@ -252,13 +271,13 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 
 	// Initialize global network modes early so NewNode can access them
 	corenet.IsDedicated = false
-	corenet.IsClientOnly = isClientOnly
-	corenet.ForceClientOnly = isClientOnly
+	corenet.SetIsClientOnly(isClientOnly)
+	corenet.SetForceClientOnly(isClientOnly)
 
 	// 1. Direct standard log output & logger output to our JSON event queue
 	errWriter := &EventWriter{original: os.Stderr}
 	logger.SetOutput(errWriter)
-	logger.DisplayWriter = &EventWriter{original: os.Stdout}
+	logger.SetDisplayWriter(&EventWriter{original: os.Stdout})
 
 	logger.Info().Msg("Starting embedded Go Meshsage Node...")
 
@@ -424,7 +443,10 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 	coreproto.InitializeBlockchain(globalCtx, host)
 
 	// Start the global sequential mailbox sync manager
-	go coreproto.StartGlobalMailboxSyncManager(globalCtx, host, priv)
+	go func() {
+		defer logger.RecoverLoop("mailboxSyncManager")
+		coreproto.StartGlobalMailboxSyncManager(globalCtx, host, priv)
+	}()
 
 	// Synchronize virtual time with seed relays on startup
 	var seedIDs []peer.ID
@@ -607,6 +629,7 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 	// Start periodic reconnection checks. ResumeNetwork and this loop share a
 	// single-flight coordinator so overlapping lifecycle wakeups never fight.
 	go func() {
+		defer logger.RecoverLoop("seedRecoveryLoop")
 		// Group seeds by Peer ID once
 		seedsInfo := parsePeerAddrs(DefaultSeeds)
 
@@ -631,8 +654,14 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 	}()
 
 	// Monitor threads
-	go corenet.RunDetailedPeerMonitor(globalCtx, host, relaySource)
-	go corenet.StartNetworkMonitor(globalCtx, host)
+	go func() {
+		defer logger.RecoverLoop("detailedPeerMonitor")
+		corenet.RunDetailedPeerMonitor(globalCtx, host, relaySource)
+	}()
+	go func() {
+		defer logger.RecoverLoop("networkMonitor")
+		corenet.StartNetworkMonitor(globalCtx, host)
+	}()
 
 	publishNodeRuntime(nodeRuntime{host: host, priv: priv, ctx: globalCtx, cancel: globalCancel, resumeCoordinator: resumeCoordinator, clientOnly: isClientOnly})
 	started = true
@@ -651,7 +680,9 @@ func pushPeerConnectionEvent(eventType string, id peer.ID) {
 }
 
 //export SendDirectMessage
-func SendDirectMessage(targetStr, contentStr *C.char) *C.char {
+func SendDirectMessage(targetStr, contentStr *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("SendDirectMessage", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	globalHost := runtime.host
 	globalPriv := runtime.priv
@@ -695,7 +726,9 @@ func SendDirectMessage(targetStr, contentStr *C.char) *C.char {
 }
 
 //export InitiateSession
-func InitiateSession(targetStr *C.char) *C.char {
+func InitiateSession(targetStr *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("InitiateSession", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	globalHost := runtime.host
 	globalPriv := runtime.priv
@@ -718,8 +751,11 @@ func InitiateSession(targetStr *C.char) *C.char {
 		return C.CString("Invalid peer ID: " + err.Error())
 	}
 
-	// Whitelist the peer ID in Connection Gater by saving a blank profile
-	if errProfile := corestore.SavePeerProfile(targetID.String(), "", "", "", ""); errProfile != nil {
+	// Whitelist the peer ID in Connection Gater with a placeholder row. Must
+	// not overwrite an existing profile: SavePeerProfile (INSERT OR REPLACE)
+	// resets publish_ts to 0, which silently disabled profile replay
+	// protection until the next newer-than-0 update arrived.
+	if errProfile := corestore.EnsurePeerProfileRow(targetID.String()); errProfile != nil {
 		logger.Error().Err(errProfile).Str("peerID", targetID.String()).Msg("Failed to whitelist peer profile")
 	}
 
@@ -737,7 +773,9 @@ func InitiateSession(targetStr *C.char) *C.char {
 }
 
 //export SendReadReceipt
-func SendReadReceipt(targetStr, msgIDStr *C.char) *C.char {
+func SendReadReceipt(targetStr, msgIDStr *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("SendReadReceipt", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	globalHost := runtime.host
 	globalCtx := runtime.ctx
@@ -768,7 +806,9 @@ func SendReadReceipt(targetStr, msgIDStr *C.char) *C.char {
 }
 
 //export ResetPeerSession
-func ResetPeerSession(peerIDStr *C.char) *C.char {
+func ResetPeerSession(peerIDStr *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("ResetPeerSession", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	globalHost := runtime.host
 	globalCtx := runtime.ctx
@@ -798,7 +838,9 @@ func ResetPeerSession(peerIDStr *C.char) *C.char {
 }
 
 //export SendGroupChat
-func SendGroupChat(groupIDStr, contentStr *C.char) *C.char {
+func SendGroupChat(groupIDStr, contentStr *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("SendGroupChat", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	globalHost := runtime.host
 	globalCtx := runtime.ctx
@@ -817,7 +859,9 @@ func SendGroupChat(groupIDStr, contentStr *C.char) *C.char {
 }
 
 //export JoinGroup
-func JoinGroup(groupIDStr, membersStr *C.char) *C.char {
+func JoinGroup(groupIDStr, membersStr *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("JoinGroup", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	globalHost := runtime.host
 	globalPriv := runtime.priv
@@ -847,7 +891,9 @@ func JoinGroup(groupIDStr, membersStr *C.char) *C.char {
 }
 
 //export CreateGroup
-func CreateGroup(membersStr *C.char) *C.char {
+func CreateGroup(membersStr *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("CreateGroup", &ret)
+
 	b := make([]byte, 8)
 	_, err := rand.Read(b)
 	if err != nil {
@@ -855,7 +901,9 @@ func CreateGroup(membersStr *C.char) *C.char {
 	}
 	groupID := fmt.Sprintf("group-%x", b)
 
-	errStr := JoinGroup(C.CString(groupID), membersStr)
+	groupIDC := C.CString(groupID)
+	defer C.free(unsafe.Pointer(groupIDC))
+	errStr := JoinGroup(groupIDC, membersStr)
 	if errStr != nil {
 		return errStr
 	}
@@ -863,7 +911,9 @@ func CreateGroup(membersStr *C.char) *C.char {
 }
 
 //export SetAlias
-func SetAlias(peerIDStr, aliasStr *C.char) *C.char {
+func SetAlias(peerIDStr, aliasStr *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("SetAlias", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	if runtime.host == nil {
 		return C.CString("Error: Node not started")
@@ -885,7 +935,9 @@ func SetAlias(peerIDStr, aliasStr *C.char) *C.char {
 }
 
 //export GetAliasByPeerID
-func GetAliasByPeerID(peerIDStr *C.char) *C.char {
+func GetAliasByPeerID(peerIDStr *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("GetAliasByPeerID", &ret)
+
 	peerID := C.GoString(peerIDStr)
 	alias, err := corestore.FindAliasByPeerID(peerID)
 	if err != nil {
@@ -895,7 +947,9 @@ func GetAliasByPeerID(peerIDStr *C.char) *C.char {
 }
 
 //export SearchLocalAliases
-func SearchLocalAliases(queryStr *C.char) *C.char {
+func SearchLocalAliases(queryStr *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("SearchLocalAliases", &ret)
+
 	query := C.GoString(queryStr)
 	results, err := corestore.SearchAliases(query)
 	if err != nil {
@@ -912,7 +966,9 @@ func SearchLocalAliases(queryStr *C.char) *C.char {
 }
 
 //export ResolveAlias
-func ResolveAlias(aliasStr *C.char) *C.char {
+func ResolveAlias(aliasStr *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("ResolveAlias", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	if runtime.host == nil {
 		return C.CString("Error: Node not started")
@@ -928,7 +984,9 @@ func ResolveAlias(aliasStr *C.char) *C.char {
 }
 
 //export ReverseResolveAlias
-func ReverseResolveAlias(peerIDStr *C.char) *C.char {
+func ReverseResolveAlias(peerIDStr *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("ReverseResolveAlias", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	if runtime.host == nil {
 		return C.CString("Error: Node not started")
@@ -944,7 +1002,9 @@ func ReverseResolveAlias(peerIDStr *C.char) *C.char {
 }
 
 //export GetLocalPeerID
-func GetLocalPeerID() *C.char {
+func GetLocalPeerID() (ret *C.char) {
+	defer RecoverFFIPanic("GetLocalPeerID", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	globalHost := runtime.host
 	if globalHost == nil {
@@ -954,7 +1014,9 @@ func GetLocalPeerID() *C.char {
 }
 
 //export PollEvent
-func PollEvent() *C.char {
+func PollEvent() (ret *C.char) {
+	defer RecoverFFIPanic("PollEvent", &ret)
+
 	// Pop() now returns "" after 500ms timeout — never blocks forever
 	event := eventQueue.Pop()
 	return C.CString(event)
@@ -962,6 +1024,8 @@ func PollEvent() *C.char {
 
 //export FreeString
 func FreeString(ptr *C.char) {
+	defer RecoverFFIPanic("FreeString", nil)
+
 	if ptr != nil {
 		C.free(unsafe.Pointer(ptr))
 	}
@@ -969,6 +1033,8 @@ func FreeString(ptr *C.char) {
 
 //export StopNode
 func StopNode() {
+	defer RecoverFFIPanic("StopNode", nil)
+
 	nodeLifecycleMu.Lock()
 	defer nodeLifecycleMu.Unlock()
 	stopNodeRuntime()
@@ -1049,6 +1115,8 @@ func resumePeerHealthy(ctx context.Context, h host.Host, id peer.ID) bool {
 
 //export ResumeNetwork
 func ResumeNetwork() {
+	defer RecoverFFIPanic("ResumeNetwork", nil)
+
 	runtime := nodeRuntimeSnapshot()
 	globalHost := runtime.host
 	globalCtx := runtime.ctx
@@ -1070,12 +1138,16 @@ func ResumeNetwork() {
 }
 
 //export InitializeDartApi
-func InitializeDartApi(data unsafe.Pointer) C.int {
+func InitializeDartApi(data unsafe.Pointer) (ret C.int) {
+	defer RecoverFFIPanic("InitializeDartApi", &ret)
+
 	return C.int(C.Dart_InitializeApiDL(data))
 }
 
 //export RegisterPort
 func RegisterPort(portID C.int64_t) {
+	defer RecoverFFIPanic("RegisterPort", nil)
+
 	portMutex.Lock()
 	id := int64(portID)
 	found := false
@@ -1095,19 +1167,50 @@ func RegisterPort(portID C.int64_t) {
 	eventQueue.FlushPending(id)
 }
 
+//export UnregisterPort
+func UnregisterPort(portID C.int64_t) {
+	defer RecoverFFIPanic("UnregisterPort", nil)
+
+	portMutex.Lock()
+	id := int64(portID)
+	var active []int64
+	found := false
+	for _, p := range globalPortIDs {
+		if p == id {
+			found = true
+			continue
+		}
+		active = append(active, p)
+	}
+	if found {
+		globalPortIDs = active
+	}
+	portMutex.Unlock()
+
+	if found {
+		logger.Info().Int64("portID", id).Msg("Unregistered Dart Native Port ID from Go")
+	}
+}
+
 //export GetNetworkStats
-func GetNetworkStats() *C.char {
+func GetNetworkStats() (ret *C.char) {
+	defer RecoverFFIPanic("GetNetworkStats", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	return C.CString(networkStatsWithRuntime(coreproto.GetNetworkStatsJSON(), runtime))
 }
 
 //export GetVirtualTime
-func GetVirtualTime() C.int64_t {
+func GetVirtualTime() (ret C.int64_t) {
+	defer RecoverFFIPanic("GetVirtualTime", &ret)
+
 	return C.int64_t(coreproto.GetVirtualTime().UnixNano() / int64(time.Millisecond))
 }
 
 //export TriggerTimeSync
 func TriggerTimeSync() {
+	defer RecoverFFIPanic("TriggerTimeSync", nil)
+
 	runtime := nodeRuntimeSnapshot()
 	globalHost := runtime.host
 	globalCtx := runtime.ctx
@@ -1131,7 +1234,9 @@ func TriggerTimeSync() {
 }
 
 //export GetChatHistory
-func GetChatHistory(targetIDVal *C.char, isGroupVal C.int, limit C.int, offset C.int) *C.char {
+func GetChatHistory(targetIDVal *C.char, isGroupVal C.int, limit C.int, offset C.int) (ret *C.char) {
+	defer RecoverFFIPanic("GetChatHistory", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	globalHost := runtime.host
 	if globalHost == nil {
@@ -1160,7 +1265,9 @@ func GetChatHistory(targetIDVal *C.char, isGroupVal C.int, limit C.int, offset C
 }
 
 //export GetChatMetadata
-func GetChatMetadata() *C.char {
+func GetChatMetadata() (ret *C.char) {
+	defer RecoverFFIPanic("GetChatMetadata", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	globalHost := runtime.host
 	if globalHost == nil {
@@ -1187,7 +1294,9 @@ func GetChatMetadata() *C.char {
 }
 
 //export MarkMessagesAsRead
-func MarkMessagesAsRead(targetIDVal *C.char, isGroupVal C.int) *C.char {
+func MarkMessagesAsRead(targetIDVal *C.char, isGroupVal C.int) (ret *C.char) {
+	defer RecoverFFIPanic("MarkMessagesAsRead", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	globalHost := runtime.host
 	if globalHost == nil {
@@ -1205,7 +1314,9 @@ func MarkMessagesAsRead(targetIDVal *C.char, isGroupVal C.int) *C.char {
 }
 
 //export DeleteMessageFFI
-func DeleteMessageFFI(msgIDVal *C.char) *C.char {
+func DeleteMessageFFI(msgIDVal *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("DeleteMessageFFI", &ret)
+
 	msgID := C.GoString(msgIDVal)
 	err := corestore.DeleteMessageByID(msgID)
 	if err != nil {
@@ -1215,7 +1326,9 @@ func DeleteMessageFFI(msgIDVal *C.char) *C.char {
 }
 
 //export ClearChatHistoryFFI
-func ClearChatHistoryFFI(targetIDVal *C.char, isGroupVal C.int) *C.char {
+func ClearChatHistoryFFI(targetIDVal *C.char, isGroupVal C.int) (ret *C.char) {
+	defer RecoverFFIPanic("ClearChatHistoryFFI", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	globalHost := runtime.host
 	if globalHost == nil {
@@ -1233,7 +1346,9 @@ func ClearChatHistoryFFI(targetIDVal *C.char, isGroupVal C.int) *C.char {
 }
 
 //export ImportLegacyMessage
-func ImportLegacyMessage(senderVal, recipientVal, contentVal, msgIDVal, msgTypeVal, statusVal *C.char, timestampMs C.int64_t) *C.char {
+func ImportLegacyMessage(senderVal, recipientVal, contentVal, msgIDVal, msgTypeVal, statusVal *C.char, timestampMs C.int64_t) (ret *C.char) {
+	defer RecoverFFIPanic("ImportLegacyMessage", &ret)
+
 	sender := C.GoString(senderVal)
 	recipient := C.GoString(recipientVal)
 	content := C.GoString(contentVal)
@@ -1269,7 +1384,9 @@ func ImportLegacyMessage(senderVal, recipientVal, contentVal, msgIDVal, msgTypeV
 }
 
 //export SaveOutgoingMessage
-func SaveOutgoingMessage(senderIDVal, recipientIDVal, contentVal, msgIDVal, msgHashVal, msgTypeVal, statusVal *C.char) *C.char {
+func SaveOutgoingMessage(senderIDVal, recipientIDVal, contentVal, msgIDVal, msgHashVal, msgTypeVal, statusVal *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("SaveOutgoingMessage", &ret)
+
 	senderID := C.GoString(senderIDVal)
 	recipientID := C.GoString(recipientIDVal)
 	content := C.GoString(contentVal)
@@ -1286,7 +1403,9 @@ func SaveOutgoingMessage(senderIDVal, recipientIDVal, contentVal, msgIDVal, msgH
 }
 
 //export CreateGroupProper
-func CreateGroupProper(aliasStr, groupTypeStr, membersStr *C.char) *C.char {
+func CreateGroupProper(aliasStr, groupTypeStr, membersStr *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("CreateGroupProper", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	if runtime.host == nil {
 		return C.CString("Error: Node not started")
@@ -1373,7 +1492,9 @@ func CreateGroupProper(aliasStr, groupTypeStr, membersStr *C.char) *C.char {
 }
 
 //export JoinGroupProper
-func JoinGroupProper(aliasStr *C.char) *C.char {
+func JoinGroupProper(aliasStr *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("JoinGroupProper", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	if runtime.host == nil {
 		return C.CString("Error: Node not started")
@@ -1413,7 +1534,9 @@ func JoinGroupProper(aliasStr *C.char) *C.char {
 }
 
 //export GroupAddMember
-func GroupAddMember(aliasOrIDStr, memberStr *C.char) *C.char {
+func GroupAddMember(aliasOrIDStr, memberStr *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("GroupAddMember", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	if runtime.host == nil {
 		return C.CString("Error: Node not started")
@@ -1478,7 +1601,9 @@ func GroupAddMember(aliasOrIDStr, memberStr *C.char) *C.char {
 }
 
 //export GroupRemoveMember
-func GroupRemoveMember(aliasOrIDStr, memberStr *C.char) *C.char {
+func GroupRemoveMember(aliasOrIDStr, memberStr *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("GroupRemoveMember", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	if runtime.host == nil {
 		return C.CString("Error: Node not started")
@@ -1523,7 +1648,9 @@ func GroupRemoveMember(aliasOrIDStr, memberStr *C.char) *C.char {
 }
 
 //export GroupExit
-func GroupExit(aliasOrIDStr *C.char) *C.char {
+func GroupExit(aliasOrIDStr *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("GroupExit", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	if runtime.host == nil {
 		return C.CString("Error: Node not started")
@@ -1558,7 +1685,9 @@ func GroupExit(aliasOrIDStr *C.char) *C.char {
 }
 
 //export GroupDisband
-func GroupDisband(aliasOrIDStr *C.char) *C.char {
+func GroupDisband(aliasOrIDStr *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("GroupDisband", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	if runtime.host == nil {
 		return C.CString("Error: Node not started")
@@ -1593,7 +1722,9 @@ func GroupDisband(aliasOrIDStr *C.char) *C.char {
 }
 
 //export GetGroupInfo
-func GetGroupInfo(aliasOrIDStr *C.char) *C.char {
+func GetGroupInfo(aliasOrIDStr *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("GetGroupInfo", &ret)
+
 	aliasOrID := C.GoString(aliasOrIDStr)
 
 	// Try reading by alias first
@@ -1653,7 +1784,9 @@ func GetGroupInfo(aliasOrIDStr *C.char) *C.char {
 }
 
 //export GetJoinedGroups
-func GetJoinedGroups() *C.char {
+func GetJoinedGroups() (ret *C.char) {
+	defer RecoverFFIPanic("GetJoinedGroups", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	globalHost := runtime.host
 	if globalHost == nil {
@@ -1706,7 +1839,9 @@ func GetJoinedGroups() *C.char {
 }
 
 //export SetMailboxPollingInterval
-func SetMailboxPollingInterval(seconds C.int) *C.char {
+func SetMailboxPollingInterval(seconds C.int) (ret *C.char) {
+	defer RecoverFFIPanic("SetMailboxPollingInterval", &ret)
+
 	if nodeRuntimeSnapshot().host == nil {
 		return C.CString("Error: Node not started")
 	}
@@ -1717,7 +1852,9 @@ func SetMailboxPollingInterval(seconds C.int) *C.char {
 }
 
 //export TriggerMailboxFetch
-func TriggerMailboxFetch() *C.char {
+func TriggerMailboxFetch() (ret *C.char) {
+	defer RecoverFFIPanic("TriggerMailboxFetch", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	globalHost := runtime.host
 	globalCtx := runtime.ctx
@@ -1745,7 +1882,9 @@ func TriggerMailboxFetch() *C.char {
 }
 
 //export UploadFile
-func UploadFile(filePathStr *C.char) *C.char {
+func UploadFile(filePathStr *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("UploadFile", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	globalHost := runtime.host
 	globalCtx := runtime.ctx
@@ -1784,7 +1923,9 @@ func UploadFile(filePathStr *C.char) *C.char {
 }
 
 //export DownloadFile
-func DownloadFile(manifestCIDStr, keyB64Str, savePathStr *C.char) *C.char {
+func DownloadFile(manifestCIDStr, keyB64Str, savePathStr *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("DownloadFile", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	globalHost := runtime.host
 	globalCtx := runtime.ctx
@@ -1830,7 +1971,9 @@ func DownloadFile(manifestCIDStr, keyB64Str, savePathStr *C.char) *C.char {
 }
 
 //export GetPeerConnInfo
-func GetPeerConnInfo(peerIDStr *C.char) *C.char {
+func GetPeerConnInfo(peerIDStr *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("GetPeerConnInfo", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	globalHost := runtime.host
 	type PeerConnInfoResult struct {
@@ -1920,7 +2063,9 @@ func GetPeerConnInfo(peerIDStr *C.char) *C.char {
 }
 
 //export ConnectPeer
-func ConnectPeer(peerIDStr *C.char) *C.char {
+func ConnectPeer(peerIDStr *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("ConnectPeer", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	globalHost := runtime.host
 	globalCtx := runtime.ctx
@@ -1942,6 +2087,8 @@ func ConnectPeer(peerIDStr *C.char) *C.char {
 		corenet.AllowPeerExplicitly(pinfo.ID)
 
 		go func() {
+			// The grant is transient: it only covers this dial attempt.
+			defer corenet.RemoveExplicitPeer(pinfo.ID)
 			globalHost.Peerstore().AddAddrs(pinfo.ID, pinfo.Addrs, 5*time.Minute)
 			logger.Info().Str("target", pinfo.ID.String()).Str("addr", ma.String()).Msg("ConnectPeer: Attempting connection to explicit multiaddr")
 			timeout := 5 * time.Second
@@ -1985,6 +2132,8 @@ func ConnectPeer(peerIDStr *C.char) *C.char {
 
 	// Run dial in the background so we don't block the UI
 	go func() {
+		// The grant is transient: it only covers this dial attempt.
+		defer corenet.RemoveExplicitPeer(peerID)
 		// Clear dial backoff for this specific peer to ensure dial is not blocked
 		if s, isSwarm := globalHost.Network().(*swarm.Swarm); isSwarm {
 			s.Backoff().Clear(peerID)
@@ -2090,7 +2239,9 @@ func ConnectPeer(peerIDStr *C.char) *C.char {
 }
 
 //export GetSeedNodes
-func GetSeedNodes() *C.char {
+func GetSeedNodes() (ret *C.char) {
+	defer RecoverFFIPanic("GetSeedNodes", &ret)
+
 	var seeds []string
 	for _, s := range DefaultSeeds {
 		ma, err := multiaddr.NewMultiaddr(s)
@@ -2117,7 +2268,9 @@ func GetSeedNodes() *C.char {
 }
 
 //export GetIceServers
-func GetIceServers() *C.char {
+func GetIceServers() (ret *C.char) {
+	defer RecoverFFIPanic("GetIceServers", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	type iceServer struct {
 		URLs       []string `json:"urls"`
@@ -2156,6 +2309,8 @@ func extractHostFromMultiaddr(ma multiaddr.Multiaddr) (string, bool) {
 
 //export SetLocalProfile
 func SetLocalProfile(displayNameVal, avatarCIDVal, avatarKeyVal *C.char) {
+	defer RecoverFFIPanic("SetLocalProfile", nil)
+
 	runtime := nodeRuntimeSnapshot()
 	globalHost := runtime.host
 	globalCtx := runtime.ctx
@@ -2227,7 +2382,9 @@ func SetLocalProfile(displayNameVal, avatarCIDVal, avatarKeyVal *C.char) {
 }
 
 //export GetPeerProfile
-func GetPeerProfile(peerIDVal *C.char) *C.char {
+func GetPeerProfile(peerIDVal *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("GetPeerProfile", &ret)
+
 	peerID := C.GoString(peerIDVal)
 	displayName, avatarCID, avatarKey, localPath, err := corestore.GetPeerProfile(peerID)
 	if err != nil {
@@ -2261,6 +2418,8 @@ func GetPeerProfile(peerIDVal *C.char) *C.char {
 
 //export ResolveOfflineProfile
 func ResolveOfflineProfile(peerIDVal *C.char) {
+	defer RecoverFFIPanic("ResolveOfflineProfile", nil)
+
 	runtime := nodeRuntimeSnapshot()
 	globalHost := runtime.host
 	if globalHost == nil {
@@ -2272,6 +2431,8 @@ func ResolveOfflineProfile(peerIDVal *C.char) {
 		corenet.AllowPeerExplicitly(pid)
 	}
 	go func() {
+		// The grant is transient: it only covers this resolution dial.
+		defer corenet.RemoveExplicitPeer(pid)
 		ctx, cancel := context.WithTimeout(runtime.ctx, 10*time.Second)
 		defer cancel()
 		name, _, err := coreproto.ResolveProfile(ctx, globalHost, peerID)
@@ -2296,7 +2457,9 @@ func ResolveOfflineProfile(peerIDVal *C.char) {
 // Returns: "ok" if download started, "no_cid" if no avatar CID known, "error:<msg>" on failure.
 //
 //export DownloadPeerAvatar
-func DownloadPeerAvatar(peerIDVal *C.char) *C.char {
+func DownloadPeerAvatar(peerIDVal *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("DownloadPeerAvatar", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	globalHost := runtime.host
 	if globalHost == nil {
@@ -2387,7 +2550,9 @@ func profileRefreshWarmupTarget(peerID string, hasSession bool, priv crypto.Priv
 }
 
 //export SendProfileKeyShare
-func SendProfileKeyShare(peerIDVal *C.char) *C.char {
+func SendProfileKeyShare(peerIDVal *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("SendProfileKeyShare", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	globalHost := runtime.host
 	if globalHost == nil {
@@ -2411,6 +2576,8 @@ func SendProfileKeyShare(peerIDVal *C.char) *C.char {
 
 //export BroadcastProfileUpdate
 func BroadcastProfileUpdate(targetsCSV, displayNameVal, avatarCIDVal, avatarKeyVal *C.char) {
+	defer RecoverFFIPanic("BroadcastProfileUpdate", nil)
+
 	runtime := nodeRuntimeSnapshot()
 	globalHost := runtime.host
 	if globalHost == nil {
@@ -2432,7 +2599,9 @@ func BroadcastProfileUpdate(targetsCSV, displayNameVal, avatarCIDVal, avatarKeyV
 }
 
 //export RegisterFCMToken
-func RegisterFCMToken(tokenStr, fcmServicePubKeyB64Str *C.char) *C.char {
+func RegisterFCMToken(tokenStr, fcmServicePubKeyB64Str *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("RegisterFCMToken", &ret)
+
 	runtime := nodeRuntimeSnapshot()
 	globalHost := runtime.host
 	if globalHost == nil {
@@ -2585,4 +2754,19 @@ func RegisterFCMToken(tokenStr, fcmServicePubKeyB64Str *C.char) *C.char {
 
 func main() {
 	// Mandatory main for C-shared libraries, but unused
+}
+
+// startNodeGoRepro invokes the StartNode export path with plain Go arguments
+// (used by the non-cgo reproduction test).
+func startNodeGoRepro(dbPath, idPath string) string {
+	dbC := C.CString(dbPath)
+	defer C.free(unsafe.Pointer(dbC))
+	idC := C.CString(idPath)
+	defer C.free(unsafe.Pointer(idC))
+	ret := StartNode(dbC, idC, 0, 1, 0)
+	if ret == nil {
+		return ""
+	}
+	defer C.free(unsafe.Pointer(ret))
+	return C.GoString(ret)
 }

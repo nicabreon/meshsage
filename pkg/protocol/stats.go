@@ -30,6 +30,10 @@ var (
 	statsBaseFileRecv   int64
 
 	statsSessionStart time.Time
+
+	// statsSaveStop terminates the previous auto-save goroutine when InitStats
+	// runs again (node restart); guarded by the node lifecycle lock in callers.
+	statsSaveStop chan struct{}
 )
 
 // NetworkStatsJSON is the JSON payload returned via FFI to Flutter.
@@ -71,16 +75,29 @@ func InitStats() {
 		statsBaseFileSent = base[5]
 		statsBaseFileRecv = base[6]
 		logger.Info().
-			Int64("total_sent_mb", (statsBaseSent+base[0])/(1024*1024)).
+			Int64("total_sent_mb", statsBaseSent/(1024*1024)).
 			Msg("Network stats loaded from DB")
 	}
+
+	// Stop the previous auto-save goroutine (if any) so node restarts do not
+	// accumulate ticker goroutines.
+	if statsSaveStop != nil {
+		close(statsSaveStop)
+	}
+	stop := make(chan struct{})
+	statsSaveStop = stop
 
 	// Auto-save every 30 seconds to survive force close (max loss = 30s of data)
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
-		for range ticker.C {
-			SaveStatsNow()
+		for {
+			select {
+			case <-ticker.C:
+				SaveStatsNow()
+			case <-stop:
+				return
+			}
 		}
 	}()
 	logger.Info().Msg("Network stats tracking initialized (auto-save every 30s)")

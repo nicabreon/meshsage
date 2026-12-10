@@ -28,6 +28,12 @@ func sendRequestX3DH(ctx context.Context, h host.Host, targetID peer.ID) {
 	if h == nil || ctx.Err() != nil {
 		return
 	}
+	if unbound, _ := ctx.Value(unboundMailboxEnvelopeKey{}).(bool); unbound {
+		logger.Warn().
+			Str("targetID", targetID.String()).
+			Msg("sendRequestX3DH: skipped for a mailbox envelope without recipient binding (possible re-routed copy)")
+		return
+	}
 	const cooldownDuration = 30 * time.Second
 	peerKey := targetID.String()
 

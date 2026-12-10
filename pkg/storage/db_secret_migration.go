@@ -5,9 +5,10 @@ import (
 	"strings"
 )
 
-// MigrateSecretColumns encrypts legacy group and skipped-message keys without
-// changing row identities, history ordering, or already encrypted values. It is
-// safe to repeat after setting the node's stable database encryption key.
+// MigrateSecretColumns encrypts legacy group keys, skipped-message keys, active
+// session ratchet material, and private prekeys without changing row identities,
+// history ordering, or already encrypted values. It is safe to repeat after
+// setting the node's stable database encryption key.
 func MigrateSecretColumns() error {
 	if DB == nil {
 		return fmt.Errorf("database not initialized")
@@ -27,10 +28,15 @@ func MigrateSecretColumns() error {
 		{"group_sender_key_history", "sender_key"},
 		{"skipped_keys_v2", "msg_key"},
 		{"skipped_keys_epochs", "msg_key"},
+		{"sessions", "root_key"},
+		{"sessions", "send_chain_key"},
+		{"sessions", "recv_chain_key"},
+		{"sessions", "local_ratchet_privkey"},
 		{"session_epochs", "root_key"},
 		{"session_epochs", "send_chain_key"},
 		{"session_epochs", "recv_chain_key"},
 		{"session_epochs", "local_ratchet_privkey"},
+		{"prekeys", "private_key"},
 	} {
 		rows, err := tx.Query("SELECT rowid, " + target.column + " FROM " + target.table + " WHERE " + target.column + " IS NOT NULL")
 		if err != nil {

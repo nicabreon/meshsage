@@ -22,6 +22,10 @@ func TestReceiveRetriesAfterPayloadStorageFailure(t *testing.T) {
 			h := regressionHost(t)
 			_, sender := regressionIdentity(t)
 			env := MessageEnvelope{ID: "durable-" + path, Type: MsgTypeText, Content: "retry must retain this message", Timestamp: time.Now().UnixNano()}
+			// Real senders always mine PoW before transmitting (SendMessage
+			// mines 16), so the test envelope must satisfy the receiver's
+			// content-floor check.
+			env.MinePoW(16)
 			plain, err := json.Marshal(env)
 			require.NoError(t, err)
 			remotePriv := bytes.Repeat([]byte{1}, 32)
@@ -85,9 +89,9 @@ func TestOfflineStorageRequiresAtLeastOneStorageNode(t *testing.T) {
 	regressionDB(t)
 	h := regressionHost(t)
 	_, target := regressionIdentity(t)
-	previousMode := corenet.IsClientOnly
-	corenet.IsClientOnly = true
-	t.Cleanup(func() { corenet.IsClientOnly = previousMode })
+	previousMode := corenet.IsClientOnly()
+	corenet.SetIsClientOnly(true)
+	t.Cleanup(func() { corenet.SetIsClientOnly(previousMode) })
 	require.ErrorContains(t, StoreOfflineMessage(context.Background(), h, target, "sender", "payload"), "no mailbox storage nodes")
 	// A cancelled caller must never receive a false queued-success response.
 	ctx, cancel := context.WithCancel(context.Background())
