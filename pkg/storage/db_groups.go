@@ -26,10 +26,10 @@ type GroupMemberV2 struct {
 
 // SaveGroupMetadata persists a group's metadata.
 func SaveGroupMetadata(meta GroupMetadata) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
-	_, err := DB.Exec(`INSERT OR REPLACE INTO group_metadata 
+	_, err := DB().Exec(`INSERT OR REPLACE INTO group_metadata 
 		(group_id, group_alias, creator_id, group_type, created_at, signature) 
 		VALUES (?, ?, ?, ?, ?, ?)`,
 		meta.GroupID, meta.GroupAlias, meta.CreatorID, meta.GroupType, meta.CreatedAt, meta.Signature)
@@ -38,7 +38,7 @@ func SaveGroupMetadata(meta GroupMetadata) error {
 
 // LoadGroupMetadata retrieves a group's metadata by its ID or Alias.
 func LoadGroupMetadata(idOrAlias string) (meta GroupMetadata, err error) {
-	if DB == nil {
+	if DB() == nil {
 		return meta, fmt.Errorf("database not initialized")
 	}
 
@@ -48,7 +48,7 @@ func LoadGroupMetadata(idOrAlias string) (meta GroupMetadata, err error) {
 		alias = "@" + alias
 	}
 
-	row := DB.QueryRow(`SELECT group_id, group_alias, creator_id, group_type, created_at, signature 
+	row := DB().QueryRow(`SELECT group_id, group_alias, creator_id, group_type, created_at, signature 
 		FROM group_metadata WHERE group_id = ? OR group_alias = ? OR group_alias = ?`,
 		idOrAlias, idOrAlias, alias)
 
@@ -58,20 +58,20 @@ func LoadGroupMetadata(idOrAlias string) (meta GroupMetadata, err error) {
 
 // GetGroupType returns the group type ("SECURE" or "UNSECURE").
 func GetGroupType(groupID string) (string, error) {
-	if DB == nil {
+	if DB() == nil {
 		return "", fmt.Errorf("database not initialized")
 	}
 	var gtype string
-	err := DB.QueryRow("SELECT group_type FROM group_metadata WHERE group_id = ?", groupID).Scan(&gtype)
+	err := DB().QueryRow("SELECT group_type FROM group_metadata WHERE group_id = ?", groupID).Scan(&gtype)
 	return gtype, err
 }
 
 // DeleteGroupMetadata removes a group completely from database (disband).
 func DeleteGroupMetadata(groupID string) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
-	tx, err := DB.Begin()
+	tx, err := DB().Begin()
 	if err != nil {
 		return err
 	}
@@ -86,10 +86,10 @@ func DeleteGroupMetadata(groupID string) error {
 
 // AddGroupMemberV2 inserts or updates a group member with their role.
 func AddGroupMemberV2(groupID, peerID, role string) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
-	_, err := DB.Exec(`INSERT OR REPLACE INTO group_members_v2 
+	_, err := DB().Exec(`INSERT OR REPLACE INTO group_members_v2 
 		(group_id, peer_id, role, joined_at) VALUES (?, ?, ?, ?)`,
 		groupID, peerID, role, time.Now().Unix())
 	return err
@@ -97,19 +97,19 @@ func AddGroupMemberV2(groupID, peerID, role string) error {
 
 // RemoveGroupMemberV2 deletes a member from the group.
 func RemoveGroupMemberV2(groupID, peerID string) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
-	_, err := DB.Exec(`DELETE FROM group_members_v2 WHERE group_id = ? AND peer_id = ?`, groupID, peerID)
+	_, err := DB().Exec(`DELETE FROM group_members_v2 WHERE group_id = ? AND peer_id = ?`, groupID, peerID)
 	return err
 }
 
 // GetGroupMembersV2 retrieves all members and their roles in a group.
 func GetGroupMembersV2(groupID string) ([]GroupMemberV2, error) {
-	if DB == nil {
+	if DB() == nil {
 		return nil, fmt.Errorf("database not initialized")
 	}
-	rows, err := DB.Query(`SELECT peer_id, role FROM group_members_v2 WHERE group_id = ? ORDER BY joined_at ASC`, groupID)
+	rows, err := DB().Query(`SELECT peer_id, role FROM group_members_v2 WHERE group_id = ? ORDER BY joined_at ASC`, groupID)
 	if err != nil {
 		return nil, err
 	}
@@ -133,11 +133,11 @@ func SaveGroupLocalKey(groupID string, key []byte) error {
 
 // GetGroupLocalKey retrieves the current local sender key for a group.
 func GetGroupLocalKey(groupID string) ([]byte, error) {
-	if DB == nil {
+	if DB() == nil {
 		return nil, fmt.Errorf("database not initialized")
 	}
 	var keyStr string
-	err := DB.QueryRow(`SELECT sender_key FROM group_local_keys WHERE group_id = ?`, groupID).Scan(&keyStr)
+	err := DB().QueryRow(`SELECT sender_key FROM group_local_keys WHERE group_id = ?`, groupID).Scan(&keyStr)
 	if err != nil {
 		return nil, err
 	}
@@ -156,11 +156,11 @@ func SaveGroupSenderKey(groupID, senderID string, key []byte) error {
 
 // GetGroupSenderKey retrieves the current sender key from a specific peer in a group.
 func GetGroupSenderKey(groupID, senderID string) ([]byte, error) {
-	if DB == nil {
+	if DB() == nil {
 		return nil, fmt.Errorf("database not initialized")
 	}
 	var keyStr string
-	err := DB.QueryRow(`SELECT sender_key FROM group_sender_keys WHERE group_id = ? AND sender_id = ?`,
+	err := DB().QueryRow(`SELECT sender_key FROM group_sender_keys WHERE group_id = ? AND sender_id = ?`,
 		groupID, senderID).Scan(&keyStr)
 	if err != nil {
 		return nil, err
@@ -174,10 +174,10 @@ func GetGroupSenderKeyHistory(groupID, senderID string) ([][]byte, error) {
 }
 
 func loadGroupKeyHistory(query string, args ...any) ([][]byte, error) {
-	if DB == nil {
+	if DB() == nil {
 		return nil, fmt.Errorf("database not initialized")
 	}
-	rows, err := DB.Query(query, args...)
+	rows, err := DB().Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -201,14 +201,14 @@ func loadGroupKeyHistory(query string, args ...any) ([][]byte, error) {
 // saveGroupKey updates the current key and its bounded history together. History
 // deduplication compares plaintext keys because encryption uses random nonces.
 func saveGroupKey(groupID, senderID string, key []byte, local bool) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
 	storedKey, err := EncryptColumn(base64.StdEncoding.EncodeToString(key))
 	if err != nil {
 		return err
 	}
-	tx, err := DB.Begin()
+	tx, err := DB().Begin()
 	if err != nil {
 		return err
 	}

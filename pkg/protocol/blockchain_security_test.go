@@ -47,7 +47,7 @@ func blockchainSecurityFixture(t *testing.T) crypto.PrivKey {
 	AddAuthorizedValidator(id.String())
 	t.Cleanup(func() {
 		ShutdownBlockchain()
-		require.NoError(t, corestore.DB.Close())
+		require.NoError(t, corestore.DB().Close())
 		corenet.IsDedicated = oldDedicated
 		corenet.SetIsClientOnly(oldClientOnly)
 		validatorMutex.Lock()
@@ -223,13 +223,13 @@ func TestReplayRejectsUnauthenticatedLedgerWithoutChangingData(t *testing.T) {
 			case "body":
 				body, err := json.Marshal([]Transaction{signedAliasTransaction(t, key, "@replay-injected", 1001)})
 				require.NoError(t, err)
-				_, err = corestore.DB.Exec(`UPDATE blockchain_blocks SET transactions_json = ? WHERE height = 0`, string(body))
+				_, err = corestore.DB().Exec(`UPDATE blockchain_blocks SET transactions_json = ? WHERE height = 0`, string(body))
 				require.NoError(t, err)
 			case "legacy commitment":
-				_, err = corestore.DB.Exec(`UPDATE blockchain_blocks SET transactions_hash = '' WHERE height = 0`)
+				_, err = corestore.DB().Exec(`UPDATE blockchain_blocks SET transactions_hash = '' WHERE height = 0`)
 				require.NoError(t, err)
 			case "signature":
-				_, err = corestore.DB.Exec(`UPDATE blockchain_blocks SET validator_signature = 'invalid' WHERE height = 0`)
+				_, err = corestore.DB().Exec(`UPDATE blockchain_blocks SET validator_signature = 'invalid' WHERE height = 0`)
 				require.NoError(t, err)
 			}
 			require.Error(t, ReplayAllBlocks())
@@ -254,7 +254,7 @@ func TestBlockAndAliasPersistenceIsAtomic(t *testing.T) {
 	key := blockchainSecurityFixture(t)
 	tx := signedAliasTransaction(t, key, "@atomic-confirmation", 1000)
 	block := signedAliasBlock(t, key, 0, "", tx)
-	_, err := corestore.DB.Exec(`CREATE TRIGGER reject_alias BEFORE INSERT ON alias_store BEGIN SELECT RAISE(ABORT, 'fixture alias failure'); END`)
+	_, err := corestore.DB().Exec(`CREATE TRIGGER reject_alias BEFORE INSERT ON alias_store BEGIN SELECT RAISE(ABORT, 'fixture alias failure'); END`)
 	require.NoError(t, err)
 	require.ErrorContains(t, VerifyAndAddBlock(&block), "fixture alias failure")
 	height, err := corestore.GetLatestBlockHeight()

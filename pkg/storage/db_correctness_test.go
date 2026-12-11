@@ -20,8 +20,8 @@ func initCorrectnessDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = DB.Close()
-		DB = nil
+		_ = DB().Close()
+		SetDB(nil)
 		DBEncryptionKey = previousKey
 	})
 }
@@ -108,7 +108,7 @@ func TestPublicPreKeyUploadPreservesPrivateRowsAndConsumption(t *testing.T) {
 	}
 	var pub, signature string
 	var consumed int
-	if err := DB.QueryRow("SELECT public_key, signature, public_consumed FROM prekeys WHERE key_id = 'key'").Scan(&pub, &signature, &consumed); err != nil {
+	if err := DB().QueryRow("SELECT public_key, signature, public_consumed FROM prekeys WHERE key_id = 'key'").Scan(&pub, &signature, &consumed); err != nil {
 		t.Fatal(err)
 	}
 	if pub != "original-public" || signature != "original-signature" || consumed != 1 {
@@ -174,10 +174,10 @@ func TestLocalPreKeyIssuanceSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	dbPath := filepath.Join(DataDir, "storage.db")
-	if err := DB.Close(); err != nil {
+	if err := DB().Close(); err != nil {
 		t.Fatal(err)
 	}
-	DB = nil
+	SetDB(nil)
 	if err := InitDatabase(dbPath); err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +194,7 @@ func TestPublicPreKeyBatchReplacementIsAtomic(t *testing.T) {
 	if err := SavePreKey("remote", "existing", "public", "", "signature"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DB.Exec(`CREATE TRIGGER deny_prekey_insert BEFORE INSERT ON prekeys WHEN NEW.key_id = 'bad' BEGIN SELECT RAISE(ABORT,'insert failed'); END`); err != nil {
+	if _, err := DB().Exec(`CREATE TRIGGER deny_prekey_insert BEFORE INSERT ON prekeys WHEN NEW.key_id = 'bad' BEGIN SELECT RAISE(ABORT,'insert failed'); END`); err != nil {
 		t.Fatal(err)
 	}
 	err := SavePublicPreKeyBatch("remote", []PublicPreKey{{KeyID: "good", PublicKey: "public", Signature: "sig"}, {KeyID: "bad", PublicKey: "public", Signature: "sig"}})
@@ -329,7 +329,7 @@ func TestStoredSecretEncryptionAndGroupHistory(t *testing.T) {
 		{"group_local_key_history", "sender_key"}, {"group_sender_key_history", "sender_key"},
 		{"skipped_keys_v2", "msg_key"},
 	} {
-		rows, err := DB.Query("SELECT " + target.column + " FROM " + target.table)
+		rows, err := DB().Query("SELECT " + target.column + " FROM " + target.table)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -365,7 +365,7 @@ func TestLegacySecretMigrationPreservesData(t *testing.T) {
 		`INSERT INTO group_sender_key_history (group_id,sender_id,sender_key) VALUES ('group','sender',?)`,
 		`INSERT INTO skipped_keys_v2 (peer_id,ratchet_pub,counter,msg_key) VALUES ('peer','cmF0Y2hldA==',3,?)`,
 	} {
-		if _, err := DB.Exec(query, key); err != nil {
+		if _, err := DB().Exec(query, key); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -374,10 +374,10 @@ func TestLegacySecretMigrationPreservesData(t *testing.T) {
 	}
 	// Reopening with the stable node key performs the startup migration.
 	dbPath := filepath.Join(DataDir, "storage.db")
-	if err := DB.Close(); err != nil {
+	if err := DB().Close(); err != nil {
 		t.Fatal(err)
 	}
-	DB = nil
+	SetDB(nil)
 	if err := InitDatabase(dbPath); err != nil {
 		t.Fatal(err)
 	}
@@ -387,7 +387,7 @@ func TestLegacySecretMigrationPreservesData(t *testing.T) {
 		{"skipped_keys_v2", "msg_key"},
 	} {
 		var count int
-		if err := DB.QueryRow("SELECT COUNT(*) FROM " + target.table + " WHERE substr(" + target.column + ",1,4) != 'enc:'").Scan(&count); err != nil {
+		if err := DB().QueryRow("SELECT COUNT(*) FROM " + target.table + " WHERE substr(" + target.column + ",1,4) != 'enc:'").Scan(&count); err != nil {
 			t.Fatal(err)
 		}
 		if count != 0 {
@@ -395,13 +395,13 @@ func TestLegacySecretMigrationPreservesData(t *testing.T) {
 		}
 	}
 	var before, after string
-	if err := DB.QueryRow(`SELECT sender_key FROM group_local_key_history WHERE rowid = 1`).Scan(&before); err != nil {
+	if err := DB().QueryRow(`SELECT sender_key FROM group_local_key_history WHERE rowid = 1`).Scan(&before); err != nil {
 		t.Fatal(err)
 	}
 	if err := MigrateSecretColumns(); err != nil {
 		t.Fatal(err)
 	}
-	if err := DB.QueryRow(`SELECT sender_key FROM group_local_key_history WHERE rowid = 1`).Scan(&after); err != nil {
+	if err := DB().QueryRow(`SELECT sender_key FROM group_local_key_history WHERE rowid = 1`).Scan(&after); err != nil {
 		t.Fatal(err)
 	}
 	if before != after || !strings.HasPrefix(after, "enc:") {
@@ -440,7 +440,7 @@ func TestDeleteGroupClearsSecretsAtomically(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := DB.Exec(`CREATE TRIGGER deny_group_key_delete BEFORE DELETE ON group_sender_keys BEGIN SELECT RAISE(ABORT,'delete failed'); END`); err != nil {
+	if _, err := DB().Exec(`CREATE TRIGGER deny_group_key_delete BEFORE DELETE ON group_sender_keys BEGIN SELECT RAISE(ABORT,'delete failed'); END`); err != nil {
 		t.Fatal(err)
 	}
 	if err := DeleteGroupMetadata("group"); err == nil {
@@ -452,7 +452,7 @@ func TestDeleteGroupClearsSecretsAtomically(t *testing.T) {
 	if _, err := GetGroupLocalKey("group"); err != nil {
 		t.Fatal("failed deletion removed a secret")
 	}
-	if _, err := DB.Exec(`DROP TRIGGER deny_group_key_delete`); err != nil {
+	if _, err := DB().Exec(`DROP TRIGGER deny_group_key_delete`); err != nil {
 		t.Fatal(err)
 	}
 	if err := DeleteGroupMetadata("group"); err != nil {
@@ -460,10 +460,10 @@ func TestDeleteGroupClearsSecretsAtomically(t *testing.T) {
 	}
 	for _, table := range []string{"group_metadata", "group_members_v2", "group_local_keys", "group_local_key_history", "group_sender_keys", "group_sender_key_history"} {
 		var gone, retained int
-		if err := DB.QueryRow("SELECT COUNT(*) FROM " + table + " WHERE group_id = 'group'").Scan(&gone); err != nil {
+		if err := DB().QueryRow("SELECT COUNT(*) FROM " + table + " WHERE group_id = 'group'").Scan(&gone); err != nil {
 			t.Fatal(err)
 		}
-		if err := DB.QueryRow("SELECT COUNT(*) FROM " + table + " WHERE group_id = 'other'").Scan(&retained); err != nil {
+		if err := DB().QueryRow("SELECT COUNT(*) FROM " + table + " WHERE group_id = 'other'").Scan(&retained); err != nil {
 			t.Fatal(err)
 		}
 		if gone != 0 || retained != 1 {
@@ -474,14 +474,14 @@ func TestDeleteGroupClearsSecretsAtomically(t *testing.T) {
 
 func TestCorruptSkippedKeyIsNotConsumed(t *testing.T) {
 	initCorrectnessDB(t)
-	if _, err := DB.Exec(`INSERT INTO skipped_keys_v2 (peer_id,ratchet_pub,counter,msg_key) VALUES ('peer','cmF0Y2hldA==',1,'enc:invalid')`); err != nil {
+	if _, err := DB().Exec(`INSERT INTO skipped_keys_v2 (peer_id,ratchet_pub,counter,msg_key) VALUES ('peer','cmF0Y2hldA==',1,'enc:invalid')`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := GetSkippedKey("peer", []byte("ratchet"), 1); err == nil {
 		t.Fatal("corrupt ciphertext accepted")
 	}
 	var count int
-	if err := DB.QueryRow(`SELECT COUNT(*) FROM skipped_keys_v2`).Scan(&count); err != nil || count != 1 {
+	if err := DB().QueryRow(`SELECT COUNT(*) FROM skipped_keys_v2`).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("corrupt key was lost: count=%d err=%v", count, err)
 	}
 }
@@ -491,7 +491,7 @@ func TestGroupKeySaveRollsBackOnHistoryFailure(t *testing.T) {
 	if err := SaveGroupLocalKey("group", []byte("original")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DB.Exec(`CREATE TRIGGER deny_history_insert BEFORE INSERT ON group_local_key_history BEGIN SELECT RAISE(ABORT,'history failed'); END`); err != nil {
+	if _, err := DB().Exec(`CREATE TRIGGER deny_history_insert BEFORE INSERT ON group_local_key_history BEGIN SELECT RAISE(ABORT,'history failed'); END`); err != nil {
 		t.Fatal(err)
 	}
 	if err := SaveGroupLocalKey("group", []byte("replacement")); err == nil {
@@ -505,20 +505,20 @@ func TestGroupKeySaveRollsBackOnHistoryFailure(t *testing.T) {
 func TestSecretMigrationRollsBackOnFailure(t *testing.T) {
 	initCorrectnessDB(t)
 	legacy := base64.StdEncoding.EncodeToString([]byte("legacy-secret"))
-	if _, err := DB.Exec(`INSERT INTO group_local_keys (group_id,sender_key) VALUES ('group',?)`, legacy); err != nil {
+	if _, err := DB().Exec(`INSERT INTO group_local_keys (group_id,sender_key) VALUES ('group',?)`, legacy); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DB.Exec(`INSERT INTO group_sender_keys (group_id,sender_id,sender_key) VALUES ('group','sender',?)`, legacy); err != nil {
+	if _, err := DB().Exec(`INSERT INTO group_sender_keys (group_id,sender_id,sender_key) VALUES ('group','sender',?)`, legacy); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DB.Exec(`CREATE TRIGGER deny_sender_migration BEFORE UPDATE ON group_sender_keys BEGIN SELECT RAISE(ABORT,'migration failed'); END`); err != nil {
+	if _, err := DB().Exec(`CREATE TRIGGER deny_sender_migration BEFORE UPDATE ON group_sender_keys BEGIN SELECT RAISE(ABORT,'migration failed'); END`); err != nil {
 		t.Fatal(err)
 	}
 	if err := MigrateSecretColumns(); err == nil {
 		t.Fatal("expected migration error")
 	}
 	var stored string
-	if err := DB.QueryRow(`SELECT sender_key FROM group_local_keys WHERE group_id = 'group'`).Scan(&stored); err != nil {
+	if err := DB().QueryRow(`SELECT sender_key FROM group_local_keys WHERE group_id = 'group'`).Scan(&stored); err != nil {
 		t.Fatal(err)
 	}
 	if stored != legacy {
@@ -534,7 +534,7 @@ func TestDeleteSessionRollsBackWhenSkippedKeyDeletionFails(t *testing.T) {
 	if err := SaveSkippedKey("peer", []byte("ratchet"), 1, []byte("message-key")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DB.Exec(`CREATE TRIGGER deny_skipped_delete BEFORE DELETE ON skipped_keys_v2 BEGIN SELECT RAISE(ABORT,'delete failed'); END`); err != nil {
+	if _, err := DB().Exec(`CREATE TRIGGER deny_skipped_delete BEFORE DELETE ON skipped_keys_v2 BEGIN SELECT RAISE(ABORT,'delete failed'); END`); err != nil {
 		t.Fatal(err)
 	}
 	if err := DeleteSession("peer"); err == nil {

@@ -255,8 +255,8 @@ func StopNode() {
 	if nodeInstance != nil {
 		nodeInstance.cancel()
 		nodeInstance.host.Close()
-		if corestore.DB != nil {
-			_ = corestore.DB.Close()
+		if corestore.DB() != nil {
+			_ = corestore.DB().Close()
 		}
 		nodeInstance = nil
 	}

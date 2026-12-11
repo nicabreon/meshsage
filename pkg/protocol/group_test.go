@@ -21,7 +21,7 @@ func TestCryptographicGroupCreation(t *testing.T) {
 	// Initialize in-memory database
 	err := corestore.InitDatabase(":memory:")
 	assert.NoError(t, err)
-	defer corestore.DB.Close()
+	defer corestore.DB().Close()
 
 	// 1. Create creator host
 	h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
@@ -72,7 +72,7 @@ func TestCryptographicGroupCreation(t *testing.T) {
 func TestUnsecureGroupOpenJoin(t *testing.T) {
 	err := corestore.InitDatabase(":memory:")
 	assert.NoError(t, err)
-	defer corestore.DB.Close()
+	defer corestore.DB().Close()
 
 	groupID := "group_public_123"
 	alias := "@woroworo"
@@ -103,7 +103,7 @@ func TestUnsecureGroupOpenJoin(t *testing.T) {
 func TestCreatorOnlyControlVerification(t *testing.T) {
 	err := corestore.InitDatabase(":memory:")
 	assert.NoError(t, err)
-	defer corestore.DB.Close()
+	defer corestore.DB().Close()
 
 	// Create Creator Host
 	h1, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
@@ -144,8 +144,8 @@ func TestRestoreGroupsAfterNodeRestartAllowsImmediateSend(t *testing.T) {
 	require.NoError(t, corestore.InitDatabase(":memory:"))
 	t.Cleanup(func() {
 		CloseAllGroupSessions()
-		if corestore.DB != nil {
-			_ = corestore.DB.Close()
+		if corestore.DB() != nil {
+			_ = corestore.DB().Close()
 		}
 		corenet.GlobalPubSub = nil
 	})

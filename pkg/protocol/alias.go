@@ -70,7 +70,7 @@ func SetupAliasService(h host.Host) {
 
 // loadPersistedAliases restores alias records from SQLite into the in-memory store
 func loadPersistedAliases() {
-	rows, err := corestore.DB.Query(`SELECT alias_hash, alias_name, peer_id, pubkey_bytes FROM alias_store`)
+	rows, err := corestore.DB().Query(`SELECT alias_hash, alias_name, peer_id, pubkey_bytes FROM alias_store`)
 	if err != nil {
 		return
 	}

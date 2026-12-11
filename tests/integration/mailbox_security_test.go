@@ -24,7 +24,7 @@ import (
 func mailboxFixture(t *testing.T) (context.Context, host.Host, host.Host) {
 	t.Helper()
 	require.NoError(t, store.InitDatabase(filepath.Join(t.TempDir(), "mailbox.db")))
-	t.Cleanup(func() { _ = store.DB.Close() })
+	t.Cleanup(func() { _ = store.DB().Close() })
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	t.Cleanup(cancel)
 	relay, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))

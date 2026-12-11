@@ -70,7 +70,7 @@ func TestReceiveCommitPreservesAuthenticatedPlaintextForRetry(t *testing.T) {
 		t.Fatalf("pending plaintext unavailable: %v", err)
 	}
 	var stored string
-	if err := DB.QueryRow("SELECT plaintext FROM pending_received_envelopes WHERE envelope_hash = ?", commit.EnvelopeHash).Scan(&stored); err != nil || !strings.HasPrefix(stored, "enc:") || strings.Contains(stored, "authenticated plaintext") {
+	if err := DB().QueryRow("SELECT plaintext FROM pending_received_envelopes WHERE envelope_hash = ?", commit.EnvelopeHash).Scan(&stored); err != nil || !strings.HasPrefix(stored, "enc:") || strings.Contains(stored, "authenticated plaintext") {
 		t.Fatalf("pending plaintext not encrypted: %v", err)
 	}
 	_, root, _, _, _, private, _, n, _, _, _, err := LoadSession("peer")
@@ -97,10 +97,10 @@ func TestReceiveCommitPreservesAuthenticatedPlaintextForRetry(t *testing.T) {
 		t.Fatalf("pending receive was not idempotent: %v", err)
 	}
 	dbPath := filepath.Join(DataDir, "storage.db")
-	if err := DB.Close(); err != nil {
+	if err := DB().Close(); err != nil {
 		t.Fatal(err)
 	}
-	DB = nil
+	SetDB(nil)
 	if err := InitDatabase(dbPath); err != nil {
 		t.Fatal(err)
 	}
@@ -135,14 +135,14 @@ func TestReceiveCommitRollsBackEveryMutationFailure(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			commit := prepareReceiveCommit(t)
-			if _, err := DB.Exec("CREATE TRIGGER fail_receive " + tc.trigger + " BEGIN SELECT RAISE(ABORT,'receive mutation failed'); END"); err != nil {
+			if _, err := DB().Exec("CREATE TRIGGER fail_receive " + tc.trigger + " BEGIN SELECT RAISE(ABORT,'receive mutation failed'); END"); err != nil {
 				t.Fatal(err)
 			}
 			if err := CommitReceivedEnvelope(commit); err == nil {
 				t.Fatal("receive mutation failure ignored")
 			}
 			assertReceiveRolledBack(t, commit)
-			if _, err := DB.Exec("DROP TRIGGER fail_receive"); err != nil {
+			if _, err := DB().Exec("DROP TRIGGER fail_receive"); err != nil {
 				t.Fatal(err)
 			}
 			if err := CommitReceivedEnvelope(commit); err != nil {
@@ -168,7 +168,7 @@ func TestReceiveCompletionRollsBackOnFailure(t *testing.T) {
 			if err := CommitReceivedEnvelope(commit); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := DB.Exec("CREATE TRIGGER fail_completion " + trigger + " BEGIN SELECT RAISE(ABORT,'completion failed'); END"); err != nil {
+			if _, err := DB().Exec("CREATE TRIGGER fail_completion " + trigger + " BEGIN SELECT RAISE(ABORT,'completion failed'); END"); err != nil {
 				t.Fatal(err)
 			}
 			if err := CompleteReceivedEnvelope(commit.EnvelopeHash); err == nil {
@@ -177,7 +177,7 @@ func TestReceiveCompletionRollsBackOnFailure(t *testing.T) {
 			if got, err := LoadPendingReceivedEnvelope(commit.EnvelopeHash); err != nil || got != commit.Plaintext || IsEnvelopeProcessed(commit.EnvelopeHash) {
 				t.Fatalf("completion failure lost retriable plaintext: %v", err)
 			}
-			if _, err := DB.Exec("DROP TRIGGER fail_completion"); err != nil {
+			if _, err := DB().Exec("DROP TRIGGER fail_completion"); err != nil {
 				t.Fatal(err)
 			}
 			if err := CompleteReceivedEnvelope(commit.EnvelopeHash); err != nil {
@@ -251,7 +251,7 @@ func TestSaveMessageRetriesAreIdempotent(t *testing.T) {
 		}
 	}
 	var count int
-	if err := DB.QueryRow("SELECT COUNT(*) FROM messages").Scan(&count); err != nil || count != 5 {
+	if err := DB().QueryRow("SELECT COUNT(*) FROM messages").Scan(&count); err != nil || count != 5 {
 		t.Fatalf("message id dedup crossed conversation boundaries: count=%d err=%v", count, err)
 	}
 	metadata, err := GetChatMetadataList("recipient")

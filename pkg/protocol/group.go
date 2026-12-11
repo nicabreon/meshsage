@@ -971,7 +971,7 @@ func ProcessGroupMessage(groupID string, msgBytes []byte, msgHash string) bool {
 // RestoreGroups restores all active group memberships from database on startup
 func RestoreGroups(ctx context.Context, h host.Host, priv crypto.PrivKey) error {
 	logger.Info().Msg("[RestoreGroups] Querying distinct group_ids from group_members_v2...")
-	rows, err := corestore.DB.Query(`SELECT DISTINCT group_id FROM group_members_v2 WHERE peer_id = ?`, h.ID().String())
+	rows, err := corestore.DB().Query(`SELECT DISTINCT group_id FROM group_members_v2 WHERE peer_id = ?`, h.ID().String())
 	if err != nil {
 		logger.Error().Err(err).Msg("[RestoreGroups] Failed to query group_members_v2")
 		return err
@@ -1257,10 +1257,10 @@ func drainGroupCommandOutbox(ctx context.Context, h host.Host, groupID string) e
 	if priv == nil {
 		return fmt.Errorf("local identity key unavailable")
 	}
-	if corestore.DB == nil {
+	if corestore.DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
-	rows, err := corestore.DB.Query(`SELECT DISTINCT recipient_id FROM group_command_outbox WHERE group_id = ? ORDER BY recipient_id`, groupID)
+	rows, err := corestore.DB().Query(`SELECT DISTINCT recipient_id FROM group_command_outbox WHERE group_id = ? ORDER BY recipient_id`, groupID)
 	if err != nil {
 		return err
 	}

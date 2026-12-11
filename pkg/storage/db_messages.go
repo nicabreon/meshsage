@@ -29,7 +29,7 @@ type ChatMetadata struct {
 
 // SaveMessage stores a message in the local database with a delivery/read status.
 func SaveMessage(senderID, recipientID, content, msgID, msgHash, msgType, status string, timestampUnixNs int64) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
 	if status == "" {
@@ -52,7 +52,7 @@ func SaveMessage(senderID, recipientID, content, msgID, msgHash, msgType, status
 			)`
 		args = append(args, senderID, recipientID, msgID)
 	}
-	_, err := DB.Exec(query, args...)
+	_, err := DB().Exec(query, args...)
 	if err != nil {
 		return fmt.Errorf("failed to insert message: %w", err)
 	}
@@ -65,13 +65,13 @@ func SaveOutgoingMessage(senderID, recipientID, content, msgID, msgHash, msgType
 	if msgID == "" {
 		return SaveMessage(senderID, recipientID, content, msgID, msgHash, msgType, status, 0)
 	}
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
 	if status == "" {
 		status = "sent"
 	}
-	tx, err := DB.Begin()
+	tx, err := DB().Begin()
 	if err != nil {
 		return err
 	}
@@ -101,13 +101,13 @@ func SaveOutgoingMessage(senderID, recipientID, content, msgID, msgHash, msgType
 // EnsureOutgoingGroupMessageIDs upgrades blank IDs from older clients in place,
 // so retrying a persisted failed message updates that same history row.
 func EnsureOutgoingGroupMessageIDs(localPeerID string) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
 	if localPeerID == "" {
 		return fmt.Errorf("local peer identity unavailable")
 	}
-	_, err := DB.Exec(`UPDATE messages SET msg_id = 'gr-legacy-' || id,
+	_, err := DB().Exec(`UPDATE messages SET msg_id = 'gr-legacy-' || id,
 		msg_hash = CASE WHEN COALESCE(msg_hash, '') = '' THEN 'gr-legacy-' || id ELSE msg_hash END
 		WHERE sender_id = ? AND msg_type = 'group' AND COALESCE(msg_id, '') = ''`, localPeerID)
 	return err
@@ -116,17 +116,17 @@ func EnsureOutgoingGroupMessageIDs(localPeerID string) error {
 // GetMessageByHash retrieves a message by its hash.
 // Returns (senderID, recipientID, content, msgID, msgType, error).
 func GetMessageByHash(msgHash string) (string, string, string, string, string, error) {
-	if DB == nil {
+	if DB() == nil {
 		return "", "", "", "", "", fmt.Errorf("database not initialized")
 	}
 	var senderID, recipientID, content, msgID, msgType string
-	err := DB.QueryRow(`SELECT sender_id, recipient_id, content, COALESCE(msg_id, ''), COALESCE(msg_type, '') FROM messages WHERE msg_hash = ?`, msgHash).Scan(&senderID, &recipientID, &content, &msgID, &msgType)
+	err := DB().QueryRow(`SELECT sender_id, recipient_id, content, COALESCE(msg_id, ''), COALESCE(msg_type, '') FROM messages WHERE msg_hash = ?`, msgHash).Scan(&senderID, &recipientID, &content, &msgID, &msgType)
 	return senderID, recipientID, content, msgID, msgType, err
 }
 
 // UpdateMessageStatus updates the delivery or read status of a message based on ID or hash.
 func UpdateMessageStatus(refID string, status string) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
 	// Receipts can arrive out of order (a late "delivered" after "read"):
@@ -134,7 +134,7 @@ func UpdateMessageStatus(refID string, status string) error {
 	query := `UPDATE messages SET status = ? WHERE (msg_id = ? OR msg_hash = ?) AND NOT (
 		(status = 'read' AND ? IN ('delivered', 'sent', 'sending', 'failed')) OR
 		(status = 'delivered' AND ? IN ('sent', 'sending', 'failed')))`
-	_, err := DB.Exec(query, status, refID, refID, status, status)
+	_, err := DB().Exec(query, status, refID, refID, status, status)
 	if err != nil {
 		return fmt.Errorf("failed to update message status: %w", err)
 	}
@@ -143,16 +143,16 @@ func UpdateMessageStatus(refID string, status string) error {
 
 // MarkChatAsRead marks all incoming messages in a chat room as read.
 func MarkChatAsRead(myID, targetID string, isGroup bool) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
 	var err error
 	if isGroup {
 		query := `UPDATE messages SET status = 'read' WHERE recipient_id = ? AND sender_id != ? AND status != 'read'`
-		_, err = DB.Exec(query, targetID, myID)
+		_, err = DB().Exec(query, targetID, myID)
 	} else {
 		query := `UPDATE messages SET status = 'read' WHERE sender_id = ? AND recipient_id = ? AND status != 'read'`
-		_, err = DB.Exec(query, targetID, myID)
+		_, err = DB().Exec(query, targetID, myID)
 	}
 	if err != nil {
 		return fmt.Errorf("failed to mark chat as read: %w", err)
@@ -162,7 +162,7 @@ func MarkChatAsRead(myID, targetID string, isGroup bool) error {
 
 // GetChatMessages retrieves paginated messages for a chat room.
 func GetChatMessages(myID, targetID string, isGroup bool, limit, offset int) ([]ChatMessageResult, error) {
-	if DB == nil {
+	if DB() == nil {
 		return nil, fmt.Errorf("database not initialized")
 	}
 	var query string
@@ -198,7 +198,7 @@ func GetChatMessages(myID, targetID string, isGroup bool, limit, offset int) ([]
 		}
 	}
 
-	rows, err := DB.Query(query, args...)
+	rows, err := DB().Query(query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query messages: %w", err)
 	}
@@ -218,7 +218,7 @@ func GetChatMessages(myID, targetID string, isGroup bool, limit, offset int) ([]
 
 // GetChatMetadataList retrieves metadata about all active chat rooms.
 func GetChatMetadataList(myID string) ([]ChatMetadata, error) {
-	if DB == nil {
+	if DB() == nil {
 		return nil, fmt.Errorf("database not initialized")
 	}
 
@@ -243,7 +243,7 @@ func GetChatMetadataList(myID string) ([]ChatMetadata, error) {
 	                AND content NOT LIKE '{"type":"answer"%'
 	                AND content NOT LIKE '{"type":"candidate"%'`
 
-	rows, err := DB.Query(roomQuery, myID)
+	rows, err := DB().Query(roomQuery, myID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query rooms: %w", err)
 	}
@@ -279,9 +279,9 @@ func GetChatMetadataList(myID string) ([]ChatMetadata, error) {
 		var unreadCount int
 		var unreadErr error
 		if rm.isGroup {
-			unreadErr = DB.QueryRow("SELECT COUNT(1) FROM messages WHERE recipient_id = ? AND sender_id != ? AND status = 'unread'", rm.id, myID).Scan(&unreadCount)
+			unreadErr = DB().QueryRow("SELECT COUNT(1) FROM messages WHERE recipient_id = ? AND sender_id != ? AND status = 'unread'", rm.id, myID).Scan(&unreadCount)
 		} else {
-			unreadErr = DB.QueryRow("SELECT COUNT(1) FROM messages WHERE sender_id = ? AND recipient_id = ? AND status = 'unread'", rm.id, myID).Scan(&unreadCount)
+			unreadErr = DB().QueryRow("SELECT COUNT(1) FROM messages WHERE sender_id = ? AND recipient_id = ? AND status = 'unread'", rm.id, myID).Scan(&unreadCount)
 		}
 		if unreadErr != nil {
 			unreadCount = 0
@@ -305,7 +305,7 @@ func GetChatMetadataList(myID string) ([]ChatMetadata, error) {
 			lastArgs = []interface{}{myID, rm.id, rm.id, myID}
 		}
 
-		errLast := DB.QueryRow(lastQuery, lastArgs...).Scan(
+		errLast := DB().QueryRow(lastQuery, lastArgs...).Scan(
 			&lastMsg.ID, &lastMsg.SenderID, &lastMsg.RecipientID, &lastMsg.Content,
 			&lastMsg.MsgID, &lastMsg.MsgHash, &lastMsg.MsgType, &lastMsg.Status, &lastMsg.Timestamp,
 		)
@@ -327,10 +327,10 @@ func GetChatMetadataList(myID string) ([]ChatMetadata, error) {
 
 // DeleteMessageByID deletes a message by its ID.
 func DeleteMessageByID(msgID string) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
-	_, err := DB.Exec(`DELETE FROM messages WHERE msg_id = ?`, msgID)
+	_, err := DB().Exec(`DELETE FROM messages WHERE msg_id = ?`, msgID)
 	if err != nil {
 		return fmt.Errorf("failed to delete message: %w", err)
 	}
@@ -339,14 +339,14 @@ func DeleteMessageByID(msgID string) error {
 
 // ClearChatHistory deletes all messages for a room.
 func ClearChatHistory(myID, targetID string, isGroup bool) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
 	var err error
 	if isGroup {
-		_, err = DB.Exec(`DELETE FROM messages WHERE recipient_id = ?`, targetID)
+		_, err = DB().Exec(`DELETE FROM messages WHERE recipient_id = ?`, targetID)
 	} else {
-		_, err = DB.Exec(`DELETE FROM messages WHERE (sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?)`, myID, targetID, targetID, myID)
+		_, err = DB().Exec(`DELETE FROM messages WHERE (sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?)`, myID, targetID, targetID, myID)
 	}
 	if err != nil {
 		return fmt.Errorf("failed to clear chat history: %w", err)

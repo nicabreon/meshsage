@@ -17,7 +17,7 @@ func TestTransactionVerification(t *testing.T) {
 	logger.SetDebug(true)
 	err := corestore.InitDatabase(":memory:")
 	assert.NoError(t, err)
-	defer corestore.DB.Close()
+	defer corestore.DB().Close()
 
 	// Create a test host
 	h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
@@ -82,7 +82,7 @@ func TestTransactionVerification(t *testing.T) {
 func TestTransactionWithProdDifficulty(t *testing.T) {
 	err := corestore.InitDatabase(":memory:")
 	assert.NoError(t, err)
-	defer corestore.DB.Close()
+	defer corestore.DB().Close()
 
 	h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
 	assert.NoError(t, err)
@@ -117,7 +117,7 @@ func TestTransactionWithProdDifficulty(t *testing.T) {
 func TestBlockValidationAndReplay(t *testing.T) {
 	err := corestore.InitDatabase(":memory:")
 	assert.NoError(t, err)
-	defer corestore.DB.Close()
+	defer corestore.DB().Close()
 
 	// Reset state
 	ShutdownBlockchain()
@@ -211,7 +211,7 @@ func TestBlockValidationAndReplay(t *testing.T) {
 func TestMempool(t *testing.T) {
 	err := corestore.InitDatabase(":memory:")
 	assert.NoError(t, err)
-	defer corestore.DB.Close()
+	defer corestore.DB().Close()
 
 	h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
 	assert.NoError(t, err)
@@ -252,7 +252,7 @@ func TestMempool(t *testing.T) {
 func TestHeaderVerificationAndFraudAuditing(t *testing.T) {
 	err := corestore.InitDatabase(":memory:")
 	assert.NoError(t, err)
-	defer corestore.DB.Close()
+	defer corestore.DB().Close()
 
 	ShutdownBlockchain()
 	defer ShutdownBlockchain()
@@ -305,7 +305,7 @@ func TestHeaderVerificationAndFraudAuditing(t *testing.T) {
 func TestGetAliasRegistrationHeight(t *testing.T) {
 	err := corestore.InitDatabase(":memory:")
 	assert.NoError(t, err)
-	defer corestore.DB.Close()
+	defer corestore.DB().Close()
 
 	// Insert block with transaction manually
 	txsJSON := `[{"tx_id":"tx123","tx_type":"REGISTER_ALIAS","alias":"@frank","owner_peer_id":"peer123","pubkey_bytes_b64":"pub123","timestamp":1000,"pow_nonce":0,"pow_difficulty":16,"signature":"sig123"}]`

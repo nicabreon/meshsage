@@ -15,7 +15,7 @@ import (
 // the ciphertext is then unrecoverable via the ratchet, skipped-key, and X3DH
 // paths). Pruning it after maxAgeDays silently dropped such messages.
 func CleanupProcessedTables(maxAgeDays int) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
 	if maxAgeDays <= 0 {
@@ -34,7 +34,7 @@ func CleanupProcessedTables(maxAgeDays int) error {
 		if !hasColumn {
 			continue
 		}
-		if _, err := DB.Exec(
+		if _, err := DB().Exec(
 			"DELETE FROM "+t.name+" WHERE "+t.column+" < datetime('now', ?)", cutoff,
 		); err != nil {
 			return fmt.Errorf("cleanup %s: %w", t.name, err)
@@ -46,7 +46,7 @@ func CleanupProcessedTables(maxAgeDays int) error {
 // tableHasColumn reports whether the given table currently has the given
 // column (internal table names, so identifier interpolation is safe).
 func tableHasColumn(table, column string) (bool, error) {
-	rows, err := DB.Query("PRAGMA table_info(" + table + ")")
+	rows, err := DB().Query("PRAGMA table_info(" + table + ")")
 	if err != nil {
 		return false, err
 	}

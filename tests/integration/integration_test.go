@@ -30,7 +30,7 @@ func TestBinaryMessagingIntegration(t *testing.T) {
 	// Initialize in-memory database for testing
 	err := corestore.InitDatabase(":memory:")
 	assert.NoError(t, err)
-	defer corestore.DB.Close()
+	defer corestore.DB().Close()
 
 	// 1. Create two hosts
 	h1, _ := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
@@ -58,7 +58,7 @@ func TestBinaryMessagingIntegration(t *testing.T) {
 func TestAdaptiveRelayLogic(t *testing.T) {
 	err := corestore.InitDatabase(":memory:")
 	assert.NoError(t, err)
-	defer corestore.DB.Close()
+	defer corestore.DB().Close()
 
 	// Test Client Only mode
 	corenet.SetIsClientOnly(true)
@@ -122,13 +122,13 @@ func TestSkippedKeysPersistence(t *testing.T) {
 	require.NoError(t, err)
 
 	// Tutup DB
-	err = corestore.DB.Close()
+	err = corestore.DB().Close()
 	require.NoError(t, err)
 
 	// 2. Re-inisialisasi DB (simulasi restart/reopen)
 	err = corestore.InitDatabase(dbPath)
 	require.NoError(t, err)
-	defer corestore.DB.Close()
+	defer corestore.DB().Close()
 
 	// Muat kembali skipped key
 	loadedKey, err := corestore.GetSkippedKey(peerID, ratchetPub, counter)
@@ -142,7 +142,7 @@ func TestMailboxRateLimiter(t *testing.T) {
 
 	err := corestore.InitDatabase(":memory:")
 	require.NoError(t, err)
-	defer corestore.DB.Close()
+	defer corestore.DB().Close()
 
 	// Buat Host Server (Relay) & Client
 	hRelay, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
@@ -213,7 +213,7 @@ func TestEndToEndMailboxAndSessionExpiration(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "test_e2e_mailbox.db")
 	err := corestore.InitDatabase(dbPath)
 	require.NoError(t, err)
-	defer corestore.DB.Close()
+	defer corestore.DB().Close()
 
 	// 1. Buat Alice (Client), Bob (Client/Offline), dan Relay (Server)
 	hAlice, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
@@ -449,7 +449,7 @@ func TestEndToEndMailboxAndSessionExpiration(t *testing.T) {
 	}
 drainedFinalEvents:
 	var persistedCount int
-	require.NoError(t, corestore.DB.QueryRow(`SELECT COUNT(*) FROM messages WHERE msg_id = ?`, msg2ID).Scan(&persistedCount))
+	require.NoError(t, corestore.DB().QueryRow(`SELECT COUNT(*) FROM messages WHERE msg_id = ?`, msg2ID).Scan(&persistedCount))
 	require.Equal(t, 1, persistedCount, "the recovered message should be persisted exactly once")
 }
 
@@ -459,7 +459,7 @@ func TestMailboxMessageSizeLimit(t *testing.T) {
 
 	err := corestore.InitDatabase(":memory:")
 	require.NoError(t, err)
-	defer corestore.DB.Close()
+	defer corestore.DB().Close()
 
 	// Buat Host Server & Client
 	hRelay, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
@@ -535,7 +535,7 @@ func TestMailboxAntiSpamCheck(t *testing.T) {
 
 	err := corestore.InitDatabase(":memory:")
 	require.NoError(t, err)
-	defer corestore.DB.Close()
+	defer corestore.DB().Close()
 
 	// Buat Host Server & Client
 	hRelay, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))

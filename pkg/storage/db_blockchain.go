@@ -24,10 +24,10 @@ func saveLedgerAliases(tx *sql.Tx, aliases []LedgerAlias) error {
 
 // SaveCommittedBlockAndAliases commits a full block and its projection atomically.
 func SaveCommittedBlockAndAliases(height int64, hash, prevHash string, ts int64, validator, signature, transactionsHash, txsJSON string, aliases []LedgerAlias) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
-	tx, err := DB.Begin()
+	tx, err := DB().Begin()
 	if err != nil {
 		return err
 	}
@@ -46,10 +46,10 @@ func SaveCommittedBlockAndAliases(height int64, hash, prevHash string, ts int64,
 
 // ReplaceLedgerAliases updates a fully verified replay projection in one transaction.
 func ReplaceLedgerAliases(aliases []LedgerAlias) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
-	tx, err := DB.Begin()
+	tx, err := DB().Begin()
 	if err != nil {
 		return err
 	}
@@ -71,10 +71,10 @@ func SaveBlock(height int64, hash, prevHash string, ts int64, validator, signatu
 // SaveCommittedBlock persists the signed transaction commitment, including for
 // header-only clients whose transactions_json is "null".
 func SaveCommittedBlock(height int64, hash, prevHash string, ts int64, validator, signature, transactionsHash, txsJSON string) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
-	_, err := DB.Exec(`INSERT OR REPLACE INTO blockchain_blocks 
+	_, err := DB().Exec(`INSERT OR REPLACE INTO blockchain_blocks 
 		(height, block_hash, prev_block_hash, timestamp, validator_peer_id, validator_signature, transactions_hash, transactions_json)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		height, hash, prevHash, ts, validator, signature, transactionsHash, txsJSON)
@@ -90,11 +90,11 @@ func GetBlock(height int64) (hash, prevHash string, ts int64, validator, signatu
 // GetCommittedBlock retrieves the commitment stored with the original header.
 // Empty commitments identify legacy rows; they must never be inferred from the body.
 func GetCommittedBlock(height int64) (hash, prevHash string, ts int64, validator, signature, transactionsHash, txsJSON string, err error) {
-	if DB == nil {
+	if DB() == nil {
 		err = fmt.Errorf("database not initialized")
 		return
 	}
-	row := DB.QueryRow(`SELECT block_hash, prev_block_hash, timestamp, validator_peer_id, validator_signature, transactions_hash, transactions_json
+	row := DB().QueryRow(`SELECT block_hash, prev_block_hash, timestamp, validator_peer_id, validator_signature, transactions_hash, transactions_json
 		FROM blockchain_blocks WHERE height = ?`, height)
 	err = row.Scan(&hash, &prevHash, &ts, &validator, &signature, &transactionsHash, &txsJSON)
 	return
@@ -103,11 +103,11 @@ func GetCommittedBlock(height int64) (hash, prevHash string, ts int64, validator
 // GetLatestBlockHeight returns the highest block height in the blockchain ledger.
 // Returns -1 if no blocks exist yet.
 func GetLatestBlockHeight() (int64, error) {
-	if DB == nil {
+	if DB() == nil {
 		return -1, fmt.Errorf("database not initialized")
 	}
 	var height int64
-	err := DB.QueryRow(`SELECT COALESCE(MAX(height), -1) FROM blockchain_blocks`).Scan(&height)
+	err := DB().QueryRow(`SELECT COALESCE(MAX(height), -1) FROM blockchain_blocks`).Scan(&height)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return -1, nil
@@ -119,11 +119,11 @@ func GetLatestBlockHeight() (int64, error) {
 
 // GetLatestBlockHash returns the hash of the latest block, or empty string if no blocks exist.
 func GetLatestBlockHash() (string, error) {
-	if DB == nil {
+	if DB() == nil {
 		return "", fmt.Errorf("database not initialized")
 	}
 	var hash string
-	err := DB.QueryRow(`SELECT block_hash FROM blockchain_blocks ORDER BY height DESC LIMIT 1`).Scan(&hash)
+	err := DB().QueryRow(`SELECT block_hash FROM blockchain_blocks ORDER BY height DESC LIMIT 1`).Scan(&hash)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return "", nil
@@ -135,22 +135,22 @@ func GetLatestBlockHash() (string, error) {
 
 // DeleteBlocksFromHeight deletes all blocks starting from the specified height (used during reorgs).
 func DeleteBlocksFromHeight(height int64) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
-	_, err := DB.Exec(`DELETE FROM blockchain_blocks WHERE height >= ?`, height)
+	_, err := DB().Exec(`DELETE FROM blockchain_blocks WHERE height >= ?`, height)
 	return err
 }
 
 // GetAliasRegistrationHeight searches the ledger blocks transactions JSON to find the height where the alias was registered.
 // Returns -1 and an error if not found.
 func GetAliasRegistrationHeight(alias string) (int64, error) {
-	if DB == nil {
+	if DB() == nil {
 		return -1, fmt.Errorf("database not initialized")
 	}
 	var height int64
 	queryParam := "%\"alias\":\"" + alias + "\"%"
-	err := DB.QueryRow(`SELECT height FROM blockchain_blocks WHERE transactions_json LIKE ? LIMIT 1`, queryParam).Scan(&height)
+	err := DB().QueryRow(`SELECT height FROM blockchain_blocks WHERE transactions_json LIKE ? LIMIT 1`, queryParam).Scan(&height)
 	if err != nil {
 		return -1, err
 	}

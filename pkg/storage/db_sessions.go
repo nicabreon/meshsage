@@ -14,17 +14,17 @@ const maxArchivedSessions = 3
 // SaveSession is the compatibility API. Preserve active epoch metadata when
 // older callers update ratchet state through this function.
 func SaveSession(peerID, remoteIdentityKey, rootKey, sendChainKey, recvChainKey, remoteRatchetPub, localRatchetPriv, localRatchetPub string, n, m, pn, outboundMsgsSinceRatchet uint32) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
 	s := StoredSession{PeerID: peerID, RemoteIdentityKey: remoteIdentityKey, RootKey: rootKey, SendChainKey: sendChainKey, RecvChainKey: recvChainKey, RemoteRatchetPub: remoteRatchetPub, LocalRatchetPriv: localRatchetPriv, LocalRatchetPub: localRatchetPub, N: n, M: m, PN: pn, OutboundMsgsSinceRatchet: outboundMsgsSinceRatchet}
-	old, err := loadSessionState(DB, peerID)
+	old, err := loadSessionState(DB(), peerID)
 	if err == nil {
 		s.EpochID, s.InitiatorID, s.HandshakeTime = old.EpochID, old.InitiatorID, old.HandshakeTime
 	} else if err != sql.ErrNoRows {
 		return err
 	}
-	return saveSession(DB, s)
+	return saveSession(DB(), s)
 }
 
 type sqlExecutor interface {
@@ -64,23 +64,23 @@ func writeSession(executor sqlExecutor, table string, s StoredSession) error {
 }
 
 func SaveSessionState(s StoredSession) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
 	if s.PeerID == "" {
 		return fmt.Errorf("peer ID required")
 	}
-	return saveSession(DB, s)
+	return saveSession(DB(), s)
 }
 
 func SaveNewSession(s StoredSession) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
 	if s.PeerID == "" {
 		return fmt.Errorf("peer ID required")
 	}
-	tx, err := DB.Begin()
+	tx, err := DB().Begin()
 	if err != nil {
 		return err
 	}
@@ -128,10 +128,10 @@ func saveSessionByEpoch(executor sqlExecutor, s StoredSession) error {
 
 // LoadSessionState loads the active session with its epoch metadata.
 func LoadSessionState(peerID string) (StoredSession, error) {
-	if DB == nil {
+	if DB() == nil {
 		return StoredSession{}, fmt.Errorf("database not initialized")
 	}
-	return loadSessionState(DB, peerID)
+	return loadSessionState(DB(), peerID)
 }
 
 func loadSessionState(db *sql.DB, peerID string) (StoredSession, error) {
@@ -168,17 +168,17 @@ func scanSession(row *sql.Row) (s StoredSession, err error) {
 // LoadSessionCandidates returns active state first followed by up to three
 // archived epochs, newest first. A corrupt row is an error, never a miss.
 func LoadSessionCandidates(peerID string) ([]StoredSession, error) {
-	if DB == nil {
+	if DB() == nil {
 		return nil, fmt.Errorf("database not initialized")
 	}
 	var out []StoredSession
-	active, err := loadSessionState(DB, peerID)
+	active, err := loadSessionState(DB(), peerID)
 	if err == nil {
 		out = append(out, active)
 	} else if err != sql.ErrNoRows {
 		return nil, err
 	}
-	rows, err := DB.Query(sessionSelect("session_epochs")+` WHERE peer_id=? ORDER BY archived_at DESC LIMIT ?`, peerID, maxArchivedSessions)
+	rows, err := DB().Query(sessionSelect("session_epochs")+` WHERE peer_id=? ORDER BY archived_at DESC LIMIT ?`, peerID, maxArchivedSessions)
 	if err != nil {
 		return nil, err
 	}
@@ -339,11 +339,11 @@ func ensureIncomingEpochUnused(executor sqlExecutor, peerID, epochID string) err
 
 // LoadSession retains its original signature for existing protocol callers.
 func LoadSession(peerID string) (remoteIdentityKey, rootKey, sendChainKey, recvChainKey, remoteRatchetPub, localRatchetPriv, localRatchetPub string, n, m, pn, outboundMsgsSinceRatchet uint32, err error) {
-	if DB == nil {
+	if DB() == nil {
 		err = fmt.Errorf("database not initialized")
 		return
 	}
-	s, err := loadSessionState(DB, peerID)
+	s, err := loadSessionState(DB(), peerID)
 	if err != nil {
 		return
 	}
@@ -358,10 +358,10 @@ func queryRowsFrom(q sqlExecutor, query string, args ...any) (*sql.Rows, error) 
 }
 
 func SaveSkippedKey(peerID string, ratchetPub []byte, counter uint32, key []byte) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
-	return saveSkippedKey(DB, peerID, ratchetPub, counter, key)
+	return saveSkippedKey(DB(), peerID, ratchetPub, counter, key)
 }
 func saveSkippedKey(executor sqlExecutor, peerID string, ratchetPub []byte, counter uint32, key []byte) error {
 	return saveSkippedKeyForEpoch(executor, peerID, "", ratchetPub, counter, key)
@@ -384,15 +384,15 @@ func PeekSkippedKey(peerID string, ratchetPub []byte, counter uint32) ([]byte, e
 	return PeekSkippedKeyForEpoch(peerID, "", ratchetPub, counter)
 }
 func PeekSkippedKeyForEpoch(peerID, epochID string, ratchetPub []byte, counter uint32) ([]byte, error) {
-	if DB == nil {
+	if DB() == nil {
 		return nil, fmt.Errorf("database not initialized")
 	}
 	var stored string
 	var err error
 	if epochID == "" {
-		err = DB.QueryRow(`SELECT msg_key FROM skipped_keys_v2 WHERE peer_id=? AND ratchet_pub=? AND counter=?`, peerID, base64.StdEncoding.EncodeToString(ratchetPub), counter).Scan(&stored)
+		err = DB().QueryRow(`SELECT msg_key FROM skipped_keys_v2 WHERE peer_id=? AND ratchet_pub=? AND counter=?`, peerID, base64.StdEncoding.EncodeToString(ratchetPub), counter).Scan(&stored)
 	} else {
-		err = DB.QueryRow(`SELECT msg_key FROM skipped_keys_epochs WHERE peer_id=? AND epoch_id=? AND ratchet_pub=? AND counter=?`, peerID, epochID, base64.StdEncoding.EncodeToString(ratchetPub), counter).Scan(&stored)
+		err = DB().QueryRow(`SELECT msg_key FROM skipped_keys_epochs WHERE peer_id=? AND epoch_id=? AND ratchet_pub=? AND counter=?`, peerID, epochID, base64.StdEncoding.EncodeToString(ratchetPub), counter).Scan(&stored)
 	}
 	if err != nil {
 		return nil, err
@@ -408,10 +408,10 @@ func GetSkippedKey(peerID string, ratchetPub []byte, counter uint32) ([]byte, er
 	return key, err
 }
 func consumeSkippedKey(peerID string, ratchetPub []byte, counter uint32, expected []byte, compare bool) ([]byte, bool, error) {
-	if DB == nil {
+	if DB() == nil {
 		return nil, false, fmt.Errorf("database not initialized")
 	}
-	tx, err := DB.Begin()
+	tx, err := DB().Begin()
 	if err != nil {
 		return nil, false, err
 	}
@@ -477,10 +477,10 @@ func clearSkippedKeysForEpoch(executor sqlExecutor, peerID, epochID string) erro
 	return err
 }
 func ClearSkippedKeys(peerID string) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
-	tx, err := DB.Begin()
+	tx, err := DB().Begin()
 	if err != nil {
 		return err
 	}
@@ -495,10 +495,10 @@ func ClearSkippedKeys(peerID string) error {
 }
 
 func DeleteSession(peerID string) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
-	tx, err := DB.Begin()
+	tx, err := DB().Begin()
 	if err != nil {
 		return err
 	}
@@ -517,18 +517,18 @@ func deleteAllSessionState(tx *sql.Tx, peerID string) error {
 	return nil
 }
 func HasSession(peerID string) bool {
-	if DB == nil {
+	if DB() == nil {
 		return false
 	}
 	var count int
-	err := DB.QueryRow(`SELECT COUNT(1) FROM sessions WHERE peer_id=? AND root_key!=''`, peerID).Scan(&count)
+	err := DB().QueryRow(`SELECT COUNT(1) FROM sessions WHERE peer_id=? AND root_key!=''`, peerID).Scan(&count)
 	return err == nil && count > 0
 }
 func GetSessionUpdateTime(peerID string) (string, error) {
-	if DB == nil {
+	if DB() == nil {
 		return "", fmt.Errorf("database not initialized")
 	}
 	var v string
-	err := DB.QueryRow(`SELECT updated_at FROM sessions WHERE peer_id=?`, peerID).Scan(&v)
+	err := DB().QueryRow(`SELECT updated_at FROM sessions WHERE peer_id=?`, peerID).Scan(&v)
 	return v, err
 }

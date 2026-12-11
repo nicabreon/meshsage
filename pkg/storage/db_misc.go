@@ -2,19 +2,19 @@ package storage
 
 // TrackBlock records when a block was added for later GC.
 func TrackBlock(cidStr string) error {
-	if DB == nil {
+	if DB() == nil {
 		return nil
 	}
-	_, err := DB.Exec(`INSERT OR IGNORE INTO block_metadata (cid) VALUES (?)`, cidStr)
+	_, err := DB().Exec(`INSERT OR IGNORE INTO block_metadata (cid) VALUES (?)`, cidStr)
 	return err
 }
 
 // GetExpiredBlocks finds CIDs older than the specified days.
 func GetExpiredBlocks(days int) ([]string, error) {
-	if DB == nil {
+	if DB() == nil {
 		return nil, nil
 	}
-	rows, err := DB.Query(`SELECT cid FROM block_metadata WHERE timestamp < datetime('now', '-' || ? || ' days')`, days)
+	rows, err := DB().Query(`SELECT cid FROM block_metadata WHERE timestamp < datetime('now', '-' || ? || ' days')`, days)
 	if err != nil {
 		return nil, err
 	}
@@ -32,10 +32,10 @@ func GetExpiredBlocks(days int) ([]string, error) {
 
 // RemoveBlockMetadata removes CID from tracking.
 func RemoveBlockMetadata(cidStr string) error {
-	if DB == nil {
+	if DB() == nil {
 		return nil
 	}
-	_, err := DB.Exec(`DELETE FROM block_metadata WHERE cid = ?`, cidStr)
+	_, err := DB().Exec(`DELETE FROM block_metadata WHERE cid = ?`, cidStr)
 	return err
 }
 
@@ -43,10 +43,10 @@ func RemoveBlockMetadata(cidStr string) error {
 // Returns [totalSent, totalRecv, msgSent, msgRecv, handshakes, fileSent, fileRecv].
 func LoadNetworkStats() ([7]int64, error) {
 	var s [7]int64
-	if DB == nil {
+	if DB() == nil {
 		return s, nil
 	}
-	err := DB.QueryRow(`
+	err := DB().QueryRow(`
 		SELECT total_sent, total_recv, msg_sent, msg_recv, handshakes, file_sent, file_recv
 		FROM network_stats WHERE id = 1`).Scan(
 		&s[0], &s[1], &s[2], &s[3], &s[4], &s[5], &s[6])
@@ -55,10 +55,10 @@ func LoadNetworkStats() ([7]int64, error) {
 
 // SaveNetworkStats persists cumulative data usage counters to the database.
 func SaveNetworkStats(totalSent, totalRecv, msgSent, msgRecv, handshakes, fileSent, fileRecv int64) error {
-	if DB == nil {
+	if DB() == nil {
 		return nil
 	}
-	_, err := DB.Exec(`
+	_, err := DB().Exec(`
 		INSERT OR REPLACE INTO network_stats
 			(id, total_sent, total_recv, msg_sent, msg_recv, handshakes, file_sent, file_recv, last_updated)
 		VALUES (1, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,

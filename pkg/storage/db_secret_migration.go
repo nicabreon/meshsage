@@ -10,13 +10,13 @@ import (
 // history ordering, or already encrypted values. It is safe to repeat after
 // setting the node's stable database encryption key.
 func MigrateSecretColumns() error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
 	if len(DBEncryptionKey) != 32 {
 		return fmt.Errorf("database encryption key not initialized")
 	}
-	tx, err := DB.Begin()
+	tx, err := DB().Begin()
 	if err != nil {
 		return err
 	}

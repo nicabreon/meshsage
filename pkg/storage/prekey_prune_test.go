@@ -9,7 +9,7 @@ func TestPruneOwnPreKeys(t *testing.T) {
 	if err := InitDatabase(":memory:"); err != nil {
 		t.Fatal(err)
 	}
-	defer DB.Close()
+	defer DB().Close()
 	for _, id := range []string{"fresh", "used-recent", "used-old", "unused-old"} {
 		if err := SavePreKey("me", id, "pub", "priv-"+id, "sig"); err != nil {
 			t.Fatal(err)
@@ -22,7 +22,7 @@ func TestPruneOwnPreKeys(t *testing.T) {
 	old := time.Now().Add(-400 * 24 * time.Hour).UTC().Format("2006-01-02 15:04:05")
 	mustExec := func(q string, args ...any) {
 		t.Helper()
-		if _, err := DB.Exec(q, args...); err != nil {
+		if _, err := DB().Exec(q, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -41,7 +41,7 @@ func TestPruneOwnPreKeys(t *testing.T) {
 	}
 	for id, want := range map[string]bool{"fresh": true, "used-recent": true, "used-old": false, "unused-old": false, "public-only": true} {
 		var exists bool
-		if err := DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM prekeys WHERE key_id = ?)`, id).Scan(&exists); err != nil {
+		if err := DB().QueryRow(`SELECT EXISTS(SELECT 1 FROM prekeys WHERE key_id = ?)`, id).Scan(&exists); err != nil {
 			t.Fatal(err)
 		}
 		if exists != want {
@@ -54,7 +54,7 @@ func TestPruneOwnPreKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	var usedAt string
-	if err := DB.QueryRow(`SELECT used_at FROM prekeys WHERE key_id = 'used-recent'`).Scan(&usedAt); err != nil {
+	if err := DB().QueryRow(`SELECT used_at FROM prekeys WHERE key_id = 'used-recent'`).Scan(&usedAt); err != nil {
 		t.Fatal(err)
 	}
 	if usedAt[:10] != old[:10] {

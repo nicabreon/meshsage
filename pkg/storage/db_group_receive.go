@@ -15,7 +15,7 @@ import (
 // skippedKeys are chain keys stepped over by look-ahead decryption; they are
 // added to the sender's key history (not made active) in the same transaction.
 func SaveReceivedGroupMessage(senderID, groupID, content, msgID, msgHash, msgType, status string, timestampUnixNs int64, nextSenderKey []byte, skippedKeys ...[]byte) (inserted bool, err error) {
-	if DB == nil {
+	if DB() == nil {
 		return false, fmt.Errorf("database not initialized")
 	}
 	if msgID == "" {
@@ -30,7 +30,7 @@ func SaveReceivedGroupMessage(senderID, groupID, content, msgID, msgHash, msgTyp
 	t := time.Unix(timestampUnixNs/1e9, timestampUnixNs%1e9)
 	timestamp := t.UTC().Format("2006-01-02 15:04:05")
 
-	tx, err := DB.Begin()
+	tx, err := DB().Begin()
 	if err != nil {
 		return false, err
 	}

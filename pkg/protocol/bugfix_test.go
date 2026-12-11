@@ -40,7 +40,7 @@ func TestBUG03_SessionLock_ConcurrentAccess(t *testing.T) {
 func TestBUG03_SessionLock_NoConcurrentCorruption(t *testing.T) {
 	err := corestore.InitDatabase(":memory:")
 	require.NoError(t, err)
-	defer corestore.DB.Close()
+	defer corestore.DB().Close()
 
 	peerID := "12D3KooWConcurrentTestPeer"
 	sessionLocks = sync.Map{}
@@ -220,7 +220,7 @@ func isKnownCommand(cmd string) bool {
 func TestBUG04_StorageSessionWithRatchetKeys(t *testing.T) {
 	err := corestore.InitDatabase(":memory:")
 	require.NoError(t, err)
-	defer corestore.DB.Close()
+	defer corestore.DB().Close()
 
 	peerID := "12D3KooWTestBUG04"
 	rootKey := "cm9vdGtleWJhc2U2NHRlc3Q=" // base64
@@ -315,7 +315,7 @@ func (m *mockConn) SetWriteDeadline(t time.Time) error { return nil }
 func TestDeleteSession(t *testing.T) {
 	err := corestore.InitDatabase(":memory:")
 	require.NoError(t, err)
-	defer corestore.DB.Close()
+	defer corestore.DB().Close()
 
 	peerID := "12D3KooWTestDeleteSession"
 
@@ -355,7 +355,7 @@ func TestDeleteSession(t *testing.T) {
 func TestGroupLocalKeyHistoryAndRecovery(t *testing.T) {
 	err := corestore.InitDatabase(":memory:")
 	require.NoError(t, err)
-	defer corestore.DB.Close()
+	defer corestore.DB().Close()
 
 	groupID := "group_test_123"
 	senderID := "12D3KooWSenderBob"
@@ -429,18 +429,18 @@ func TestGroupLocalKeyHistoryAndRecovery(t *testing.T) {
 func TestEnsureColumn(t *testing.T) {
 	err := corestore.InitDatabase(":memory:")
 	require.NoError(t, err)
-	defer corestore.DB.Close()
+	defer corestore.DB().Close()
 
 	// 1. Tambah kolom baru ke tabel messages yang sudah ada
 	err = corestore.EnsureColumn("messages", "new_test_column", "TEXT DEFAULT 'default_val'")
 	require.NoError(t, err)
 
 	// 2. Verifikasi kolom baru dapat diakses
-	_, err = corestore.DB.Exec("INSERT INTO messages (sender_id, recipient_id, content, new_test_column) VALUES ('sender', 'recipient', 'content', 'custom_val')")
+	_, err = corestore.DB().Exec("INSERT INTO messages (sender_id, recipient_id, content, new_test_column) VALUES ('sender', 'recipient', 'content', 'custom_val')")
 	require.NoError(t, err)
 
 	var val string
-	err = corestore.DB.QueryRow("SELECT new_test_column FROM messages LIMIT 1").Scan(&val)
+	err = corestore.DB().QueryRow("SELECT new_test_column FROM messages LIMIT 1").Scan(&val)
 	require.NoError(t, err)
 	assert.Equal(t, "custom_val", val)
 
@@ -453,7 +453,7 @@ func TestEnsureColumn(t *testing.T) {
 func TestPreKeyDeletionAndClear(t *testing.T) {
 	err := corestore.InitDatabase(":memory:")
 	require.NoError(t, err)
-	defer corestore.DB.Close()
+	defer corestore.DB().Close()
 
 	ownerID := "12D3KooWOwner"
 	keyID1 := "key1"

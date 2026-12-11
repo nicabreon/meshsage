@@ -236,9 +236,9 @@ func isKnownChatPeer(peerID string) bool {
 		return true
 	}
 	// 3. Check if there are messages with this peer in messages table
-	if corestore.DB != nil {
+	if corestore.DB() != nil {
 		var count int
-		err := corestore.DB.QueryRow(`SELECT COUNT(1) FROM messages WHERE sender_id = ? OR recipient_id = ? LIMIT 1`, peerID, peerID).Scan(&count)
+		err := corestore.DB().QueryRow(`SELECT COUNT(1) FROM messages WHERE sender_id = ? OR recipient_id = ? LIMIT 1`, peerID, peerID).Scan(&count)
 		if err == nil && count > 0 {
 			return true
 		}
@@ -339,17 +339,17 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 	corenet.HasActiveSessionFn = func(peerID string) bool {
 		var count int
 		// 1. Check if has active E2EE session
-		err := corestore.DB.QueryRow("SELECT COUNT(1) FROM sessions WHERE peer_id = ? AND root_key != ''", peerID).Scan(&count)
+		err := corestore.DB().QueryRow("SELECT COUNT(1) FROM sessions WHERE peer_id = ? AND root_key != ''", peerID).Scan(&count)
 		if err == nil && count > 0 {
 			return true
 		}
 		// 2. Check if peer exists in profile_store (added contact)
-		err = corestore.DB.QueryRow("SELECT COUNT(1) FROM profile_store WHERE peer_id = ?", peerID).Scan(&count)
+		err = corestore.DB().QueryRow("SELECT COUNT(1) FROM profile_store WHERE peer_id = ?", peerID).Scan(&count)
 		if err == nil && count > 0 {
 			return true
 		}
 		// 3. Check if peer exists in alias_store (resolved alias contact)
-		err = corestore.DB.QueryRow("SELECT COUNT(1) FROM alias_store WHERE peer_id = ?", peerID).Scan(&count)
+		err = corestore.DB().QueryRow("SELECT COUNT(1) FROM alias_store WHERE peer_id = ?", peerID).Scan(&count)
 		if err == nil && count > 0 {
 			return true
 		}
@@ -1038,6 +1038,14 @@ func StopNode() {
 	nodeLifecycleMu.Lock()
 	defer nodeLifecycleMu.Unlock()
 	stopNodeRuntime()
+	// Close the database once the node is stopped. The app deletes or
+	// replaces the database files right after StopNode (reset / key import);
+	// previously they were deleted while still open, leaving -wal/-shm files
+	// behind and letting late goroutines write into a deleted file. Late
+	// callers now get "database is closed" errors instead.
+	if err := corestore.CloseDatabase(); err != nil {
+		logger.Warn().Err(err).Msg("StopNode: failed to close database")
+	}
 	portMutex.Lock()
 	globalPortIDs = nil
 	portMutex.Unlock()
@@ -1356,7 +1364,7 @@ func ImportLegacyMessage(senderVal, recipientVal, contentVal, msgIDVal, msgTypeV
 	msgType := C.GoString(msgTypeVal)
 	status := C.GoString(statusVal)
 
-	if corestore.DB == nil {
+	if corestore.DB() == nil {
 		return C.CString("Error: database not initialized")
 	}
 
@@ -1376,7 +1384,7 @@ func ImportLegacyMessage(senderVal, recipientVal, contentVal, msgIDVal, msgTypeV
 	query := `INSERT INTO messages (sender_id, recipient_id, content, msg_id, msg_hash, msg_type, status, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
 	msgHash := msgID
 
-	_, err := corestore.DB.Exec(query, sender, recipient, content, msgID, msgHash, msgType, status, timestampStr)
+	_, err := corestore.DB().Exec(query, sender, recipient, content, msgID, msgHash, msgType, status, timestampStr)
 	if err != nil {
 		return C.CString("Error: " + err.Error())
 	}
@@ -1793,7 +1801,7 @@ func GetJoinedGroups() (ret *C.char) {
 		return C.CString("[]")
 	}
 
-	rows, err := corestore.DB.Query(`SELECT DISTINCT group_id FROM group_members_v2 WHERE peer_id = ?`, globalHost.ID().String())
+	rows, err := corestore.DB().Query(`SELECT DISTINCT group_id FROM group_members_v2 WHERE peer_id = ?`, globalHost.ID().String())
 	if err != nil {
 		return C.CString("[]")
 	}
@@ -2356,10 +2364,10 @@ func SetLocalProfile(displayNameVal, avatarCIDVal, avatarKeyVal *C.char) {
 
 	// Broadcast profile update to all peers with active E2EE sessions
 	go func() {
-		if corestore.DB == nil {
+		if corestore.DB() == nil {
 			return
 		}
-		rows, err := corestore.DB.Query("SELECT peer_id FROM sessions")
+		rows, err := corestore.DB().Query("SELECT peer_id FROM sessions")
 		if err != nil {
 			return
 		}

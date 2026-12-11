@@ -145,7 +145,7 @@ func TestEnsurePeerProfileRowPreservesExistingProfile(t *testing.T) {
 		t.Fatalf("EnsurePeerProfileRow overwrote existing profile: name=%q cid=%q key=%q", name, cid, key)
 	}
 	var publishTS int64
-	if err := DB.QueryRow("SELECT publish_ts FROM profile_store WHERE peer_id = ?", peerID).Scan(&publishTS); err != nil {
+	if err := DB().QueryRow("SELECT publish_ts FROM profile_store WHERE peer_id = ?", peerID).Scan(&publishTS); err != nil {
 		t.Fatal(err)
 	}
 	if publishTS != 12345 {

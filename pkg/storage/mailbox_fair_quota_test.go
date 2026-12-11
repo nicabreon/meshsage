@@ -14,7 +14,7 @@ func countMailbox(t *testing.T, recipient, sender string) int {
 		q += ` AND sender_pubkey = ?`
 		args = append(args, sender)
 	}
-	if err := DB.QueryRow(q, args...).Scan(&n); err != nil {
+	if err := DB().QueryRow(q, args...).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	return n
@@ -26,7 +26,7 @@ func TestMailboxFloodDoesNotEvictOtherSenders(t *testing.T) {
 	if err := InitDatabase(":memory:"); err != nil {
 		t.Fatal(err)
 	}
-	defer DB.Close()
+	defer DB().Close()
 	const rcpt = "coord-victim"
 	for i := 0; i < 5; i++ {
 		if err := SaveMailboxMessage(fmt.Sprintf("real-%d", i), rcpt, "friend", "p"); err != nil {
@@ -46,7 +46,7 @@ func TestMailboxFloodDoesNotEvictOtherSenders(t *testing.T) {
 	}
 	// The flooder keeps its NEWEST messages.
 	var oldest string
-	if err := DB.QueryRow(`SELECT msg_hash FROM mailbox WHERE sender_pubkey='flooder' ORDER BY rowid LIMIT 1`).Scan(&oldest); err != nil {
+	if err := DB().QueryRow(`SELECT msg_hash FROM mailbox WHERE sender_pubkey='flooder' ORDER BY rowid LIMIT 1`).Scan(&oldest); err != nil {
 		t.Fatal(err)
 	}
 	if want := fmt.Sprintf("spam-%d", 2*MaxMailboxMessagesPerSender); oldest != want {
@@ -60,7 +60,7 @@ func TestMailboxCoordQuotaEvictsLargestSender(t *testing.T) {
 	if err := InitDatabase(":memory:"); err != nil {
 		t.Fatal(err)
 	}
-	defer DB.Close()
+	defer DB().Close()
 	const rcpt = "coord-busy"
 	if err := SaveMailboxMessage("real-0", rcpt, "friend", "p"); err != nil {
 		t.Fatal(err)
@@ -85,13 +85,13 @@ func TestUpdateMessageStatusNeverDowngrades(t *testing.T) {
 	if err := InitDatabase(":memory:"); err != nil {
 		t.Fatal(err)
 	}
-	defer DB.Close()
+	defer DB().Close()
 	if err := SaveOutgoingMessage("me", "you", "hi", "m1", "m1", "direct", "sent"); err != nil {
 		t.Fatal(err)
 	}
 	status := func() string {
 		var s string
-		if err := DB.QueryRow(`SELECT status FROM messages WHERE msg_id='m1'`).Scan(&s); err != nil {
+		if err := DB().QueryRow(`SELECT status FROM messages WHERE msg_id='m1'`).Scan(&s); err != nil {
 			t.Fatal(err)
 		}
 		return s

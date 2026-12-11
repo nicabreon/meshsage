@@ -58,7 +58,7 @@ type ReceiveCommit struct {
 }
 
 func CommitReceivedEnvelope(commit ReceiveCommit) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
 	if commit.EnvelopeHash == "" || commit.PeerID == "" {
@@ -77,7 +77,7 @@ func CommitReceivedEnvelope(commit ReceiveCommit) error {
 	if err != nil {
 		return err
 	}
-	tx, err := DB.Begin()
+	tx, err := DB().Begin()
 	if err != nil {
 		return err
 	}
@@ -191,10 +191,10 @@ type PendingReceivedEnvelope struct {
 // fixed first page would let a prefix of permanently failing rows starve valid
 // messages behind it (reproduced: 64 failing rows blocked row 65 forever).
 func ListPendingReceivedEnvelopes(afterRowID int64, limit int) ([]PendingReceivedEnvelope, error) {
-	if DB == nil {
+	if DB() == nil {
 		return nil, fmt.Errorf("database not initialized")
 	}
-	rows, err := DB.Query(`SELECT rowid, envelope_hash, peer_id, plaintext FROM pending_received_envelopes WHERE rowid > ? ORDER BY rowid ASC LIMIT ?`, afterRowID, limit)
+	rows, err := DB().Query(`SELECT rowid, envelope_hash, peer_id, plaintext FROM pending_received_envelopes WHERE rowid > ? ORDER BY rowid ASC LIMIT ?`, afterRowID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -221,20 +221,20 @@ func ListPendingReceivedEnvelopes(afterRowID int64, limit int) ([]PendingReceive
 // delivery failure is transient: ACKing would purge the relay copy while the
 // staged plaintext still needs a retry.
 func PendingReceivedEnvelopeExists(envelopeHash string) (bool, error) {
-	if DB == nil {
+	if DB() == nil {
 		return false, fmt.Errorf("database not initialized")
 	}
 	var exists bool
-	err := DB.QueryRow("SELECT EXISTS(SELECT 1 FROM pending_received_envelopes WHERE envelope_hash = ?)", envelopeHash).Scan(&exists)
+	err := DB().QueryRow("SELECT EXISTS(SELECT 1 FROM pending_received_envelopes WHERE envelope_hash = ?)", envelopeHash).Scan(&exists)
 	return exists, err
 }
 
 func LoadPendingReceivedEnvelope(envelopeHash string) (string, error) {
-	if DB == nil {
+	if DB() == nil {
 		return "", fmt.Errorf("database not initialized")
 	}
 	var storedPlaintext string
-	err := DB.QueryRow("SELECT plaintext FROM pending_received_envelopes WHERE envelope_hash = ?", envelopeHash).Scan(&storedPlaintext)
+	err := DB().QueryRow("SELECT plaintext FROM pending_received_envelopes WHERE envelope_hash = ?", envelopeHash).Scan(&storedPlaintext)
 	if err != nil {
 		return "", err
 	}
@@ -244,13 +244,13 @@ func LoadPendingReceivedEnvelope(envelopeHash string) (string, error) {
 // CompleteReceivedEnvelope records completed delivery and removes its pending
 // plaintext atomically. It is safe to repeat after successful completion.
 func CompleteReceivedEnvelope(envelopeHash string) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
 	if envelopeHash == "" {
 		return fmt.Errorf("received envelope hash is required")
 	}
-	tx, err := DB.Begin()
+	tx, err := DB().Begin()
 	if err != nil {
 		return err
 	}

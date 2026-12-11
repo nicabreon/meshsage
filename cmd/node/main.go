@@ -165,7 +165,7 @@ func main() {
 	// Inject database check callback to networking package to break import cycle
 	corenet.HasActiveSessionFn = func(peerID string) bool {
 		var count int
-		err := corestore.DB.QueryRow("SELECT COUNT(1) FROM sessions WHERE peer_id = ? AND root_key != ''", peerID).Scan(&count)
+		err := corestore.DB().QueryRow("SELECT COUNT(1) FROM sessions WHERE peer_id = ? AND root_key != ''", peerID).Scan(&count)
 		if err != nil {
 			return false
 		}

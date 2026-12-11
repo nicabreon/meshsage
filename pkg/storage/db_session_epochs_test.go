@@ -40,10 +40,10 @@ func TestLegacySessionArchiveMigratesSkippedKeysEncryptedAndSurvivesReopen(t *te
 		t.Fatalf("legacy skipped-key row remained: %v", err)
 	}
 	var root, local, key string
-	if err := DB.QueryRow(`SELECT root_key,local_ratchet_privkey FROM session_epochs WHERE peer_id='peer' AND epoch_id=?`, candidates[1].EpochID).Scan(&root, &local); err != nil {
+	if err := DB().QueryRow(`SELECT root_key,local_ratchet_privkey FROM session_epochs WHERE peer_id='peer' AND epoch_id=?`, candidates[1].EpochID).Scan(&root, &local); err != nil {
 		t.Fatal(err)
 	}
-	if err := DB.QueryRow(`SELECT msg_key FROM skipped_keys_epochs WHERE peer_id='peer'`).Scan(&key); err != nil {
+	if err := DB().QueryRow(`SELECT msg_key FROM skipped_keys_epochs WHERE peer_id='peer'`).Scan(&key); err != nil {
 		t.Fatal(err)
 	}
 	for name, value := range map[string]string{"root": root, "private ratchet": local, "skipped key": key} {
@@ -52,7 +52,7 @@ func TestLegacySessionArchiveMigratesSkippedKeysEncryptedAndSurvivesReopen(t *te
 		}
 	}
 	path := filepath.Join(DataDir, "storage.db")
-	if err := DB.Close(); err != nil {
+	if err := DB().Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := InitDatabase(path); err != nil {
@@ -81,7 +81,7 @@ func TestReceiveArchiveCapacityEvictsOldestArchive(t *testing.T) {
 	// must be evicted instead of rejecting the handshake (which used to wedge
 	// the peer until a manual reset).
 	var oldest string
-	if err := DB.QueryRow(`SELECT epoch_id FROM session_epochs WHERE peer_id='peer' ORDER BY archived_at ASC, rowid ASC LIMIT 1`).Scan(&oldest); err != nil {
+	if err := DB().QueryRow(`SELECT epoch_id FROM session_epochs WHERE peer_id='peer' ORDER BY archived_at ASC, rowid ASC LIMIT 1`).Scan(&oldest); err != nil {
 		t.Fatal(err)
 	}
 	if err := SavePreKey("local", "handshake-prekey", "pub", "prekey-private", "sig"); err != nil {
@@ -101,11 +101,11 @@ func TestReceiveArchiveCapacityEvictsOldestArchive(t *testing.T) {
 		t.Fatalf("prekey not consumed by accepted handshake: %v", err)
 	}
 	var archived int
-	if err := DB.QueryRow(`SELECT COUNT(*) FROM session_epochs WHERE peer_id='peer'`).Scan(&archived); err != nil || archived != maxArchivedSessions {
+	if err := DB().QueryRow(`SELECT COUNT(*) FROM session_epochs WHERE peer_id='peer'`).Scan(&archived); err != nil || archived != maxArchivedSessions {
 		t.Fatalf("archive count=%d err=%v", archived, err)
 	}
 	var exists int
-	if err := DB.QueryRow(`SELECT 1 FROM session_epochs WHERE peer_id='peer' AND epoch_id=?`, oldest).Scan(&exists); !errors.Is(err, sql.ErrNoRows) {
+	if err := DB().QueryRow(`SELECT 1 FROM session_epochs WHERE peer_id='peer' AND epoch_id=?`, oldest).Scan(&exists); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("oldest archive %q not evicted: %v", oldest, err)
 	}
 }
@@ -137,7 +137,7 @@ func TestNewSessionRejectsActiveEpochReuseWithoutRewindingState(t *testing.T) {
 		t.Fatalf("pending plaintext survived: %v", err)
 	}
 	var archived int
-	if err := DB.QueryRow(`SELECT COUNT(*) FROM session_epochs WHERE peer_id='peer'`).Scan(&archived); err != nil || archived != 0 {
+	if err := DB().QueryRow(`SELECT COUNT(*) FROM session_epochs WHERE peer_id='peer'`).Scan(&archived); err != nil || archived != 0 {
 		t.Fatalf("active epoch was copied to archive: count=%d err=%v", archived, err)
 	}
 }
@@ -158,7 +158,7 @@ func TestNewSessionMutationFailuresRollbackArchiveActiveStateAndPrekey(t *testin
 			if err := SavePreKey("local", "atomic-prekey", "pub", "private", "sig"); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := DB.Exec(test.trigger); err != nil {
+			if _, err := DB().Exec(test.trigger); err != nil {
 				t.Fatal(err)
 			}
 			incoming := epochSession("peer", "incoming-epoch", "incoming-root")
@@ -178,7 +178,7 @@ func TestNewSessionMutationFailuresRollbackArchiveActiveStateAndPrekey(t *testin
 				t.Fatalf("pending plaintext survived: %v", err)
 			}
 			var archived int
-			if err := DB.QueryRow(`SELECT COUNT(*) FROM session_epochs WHERE peer_id='peer'`).Scan(&archived); err != nil || archived != 0 {
+			if err := DB().QueryRow(`SELECT COUNT(*) FROM session_epochs WHERE peer_id='peer'`).Scan(&archived); err != nil || archived != 0 {
 				t.Fatalf("archive changed: %d err=%v", archived, err)
 			}
 		})
@@ -206,7 +206,7 @@ func TestReceiveSkippedKeyLimitAllows1000AndRejects1001Atomically(t *testing.T) 
 		t.Fatal("1001st skipped key was accepted")
 	}
 	var count int
-	if err := DB.QueryRow(`SELECT COUNT(*) FROM skipped_keys_epochs WHERE peer_id='peer' AND epoch_id='epoch'`).Scan(&count); err != nil || count != MaxStoredSkippedKeysPerEpoch {
+	if err := DB().QueryRow(`SELECT COUNT(*) FROM skipped_keys_epochs WHERE peer_id='peer' AND epoch_id='epoch'`).Scan(&count); err != nil || count != MaxStoredSkippedKeysPerEpoch {
 		t.Fatalf("stored skipped-key count=%d err=%v", count, err)
 	}
 	if _, err := LoadPendingReceivedEnvelope("skip-limit-1001"); !errors.Is(err, sql.ErrNoRows) {
@@ -233,14 +233,14 @@ func TestResetPurgesEverySessionEpochAndSkippedKey(t *testing.T) {
 	}
 	for _, table := range []string{"sessions", "session_epochs", "skipped_keys_epochs", "skipped_keys_v2"} {
 		var count int
-		if err := DB.QueryRow(`SELECT COUNT(*) FROM ` + table + ` WHERE peer_id='peer'`).Scan(&count); err != nil || count != 0 {
+		if err := DB().QueryRow(`SELECT COUNT(*) FROM ` + table + ` WHERE peer_id='peer'`).Scan(&count); err != nil || count != 0 {
 			t.Errorf("%s retained %d rows (err=%v)", table, count, err)
 		}
 	}
 }
 
 func saveSkippedKeyForTest(peer, epoch string, counter uint32) error {
-	return saveSkippedKeyForEpoch(DB, peer, epoch, []byte("ratchet"), counter, []byte("message-key"))
+	return saveSkippedKeyForEpoch(DB(), peer, epoch, []byte("ratchet"), counter, []byte("message-key"))
 }
 
 func ptrSession(s StoredSession) *StoredSession { return &s }

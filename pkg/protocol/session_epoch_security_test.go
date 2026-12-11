@@ -78,7 +78,7 @@ func TestArchivedSkippedKeyNamespaceDoesNotConsumeActiveEpochKey(t *testing.T) {
 	for epoch, key := range map[string][]byte{"active-epoch": activeKey, "archived-epoch": archivedKey} {
 		storedKey, err := store.EncryptColumn(base64.StdEncoding.EncodeToString(key))
 		require.NoError(t, err)
-		_, err = store.DB.Exec(`INSERT INTO skipped_keys_epochs(peer_id,epoch_id,ratchet_pub,counter,msg_key) VALUES(?,?,?,?,?)`,
+		_, err = store.DB().Exec(`INSERT INTO skipped_keys_epochs(peer_id,epoch_id,ratchet_pub,counter,msg_key) VALUES(?,?,?,?,?)`,
 			senderID.String(), epoch, base64.StdEncoding.EncodeToString(ratchetPub), 0, storedKey)
 		require.NoError(t, err)
 	}
@@ -121,8 +121,8 @@ func TestX3DHReplayAfterArchiveAndRestartCannotChangeActiveEpoch(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "epoch-replay.db")
 	require.NoError(t, store.InitDatabase(path))
 	t.Cleanup(func() {
-		if store.DB != nil {
-			_ = store.DB.Close()
+		if store.DB() != nil {
+			_ = store.DB().Close()
 		}
 	})
 	receiver := regressionHost(t)
@@ -147,10 +147,10 @@ func TestX3DHReplayAfterArchiveAndRestartCannotChangeActiveEpoch(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, secondEpoch, active.EpochID)
 
-	if err := store.DB.Close(); err != nil {
+	if err := store.DB().Close(); err != nil {
 		t.Fatal(err)
 	}
-	store.DB = nil
+	store.SetDB(nil)
 	require.NoError(t, store.InitDatabase(path))
 	candidates, err := store.LoadSessionCandidates(sender.ID().String())
 	require.NoError(t, err)

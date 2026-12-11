@@ -26,7 +26,7 @@ func TestBlockchainCommitmentMigrationPreservesLegacyRows(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, legacy.Close())
 	require.NoError(t, InitDatabase(path))
-	t.Cleanup(func() { require.NoError(t, DB.Close()) })
+	t.Cleanup(func() { require.NoError(t, DB().Close()) })
 
 	hash, prev, ts, validator, signature, commitment, body, err := GetCommittedBlock(0)
 	require.NoError(t, err)
@@ -38,13 +38,13 @@ func TestBlockchainCommitmentMigrationPreservesLegacyRows(t *testing.T) {
 	require.Empty(t, commitment, "migration cannot fabricate validator-authenticated commitments")
 	require.Equal(t, `[{"alias":"@legacy"}]`, body)
 	var version int
-	require.NoError(t, DB.QueryRow(`PRAGMA user_version`).Scan(&version))
+	require.NoError(t, DB().QueryRow(`PRAGMA user_version`).Scan(&version))
 	// v4 adds the transactions_hash column for commitments; v5 adds
 	// profile_store.publish_ts. Both run unconditionally, so a legacy v3
 	// database ends at version 5.
 	require.Equal(t, 5, version)
 	var publicConsumed int
-	require.NoError(t, DB.QueryRow(`SELECT public_consumed FROM prekeys WHERE key_id = 'legacy-prekey'`).Scan(&publicConsumed))
+	require.NoError(t, DB().QueryRow(`SELECT public_consumed FROM prekeys WHERE key_id = 'legacy-prekey'`).Scan(&publicConsumed))
 	require.Zero(t, publicConsumed, "old prekeys remain available after the additive consumption migration")
 
 	// Reopening is idempotent and preserves the unauthenticated legacy evidence.
@@ -57,7 +57,7 @@ func TestBlockchainCommitmentMigrationPreservesLegacyRows(t *testing.T) {
 
 func TestCommittedHeaderPersistenceRetainsUnavailableBody(t *testing.T) {
 	require.NoError(t, InitDatabase(":memory:"))
-	t.Cleanup(func() { require.NoError(t, DB.Close()) })
+	t.Cleanup(func() { require.NoError(t, DB().Close()) })
 	require.NoError(t, SaveCommittedBlock(0, "header-hash", "", 1000, "validator", "signature", "signed-commitment", "null"))
 	_, _, _, _, _, commitment, body, err := GetCommittedBlock(0)
 	require.NoError(t, err)

@@ -5,13 +5,39 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	"github.com/nicabreon/meshsage/pkg/logger"
 	_ "modernc.org/sqlite"
 )
 
-// DB is the global SQLite database connection. All storage functions use this handle.
-var DB *sql.DB
+// dbHandle is the global SQLite database connection. It is swapped atomically:
+// a restart (InitDatabase) or reset used to set the variable to nil while
+// goroutines of the previous node could still be using it, which was a data
+// race and could panic with a nil pointer.
+var dbHandle atomic.Pointer[sql.DB]
+
+// DB returns the current database handle, or nil before the first
+// InitDatabase. After CloseDatabase it keeps returning the closed handle, so a
+// late caller gets "sql: database is closed" instead of a nil-pointer panic.
+func DB() *sql.DB { return dbHandle.Load() }
+
+// SetDB replaces the handle without closing the previous one. Intended for
+// tests that need an uninitialized (nil) or substitute database.
+func SetDB(db *sql.DB) { dbHandle.Store(db) }
+
+// CloseDatabase closes the current database so its files (including the
+// -wal/-shm side files) can be deleted or replaced safely. It waits for
+// queries already running to finish; new queries fail with an error.
+func CloseDatabase() error {
+	db := DB()
+	if db == nil {
+		return nil
+	}
+	// Fold the WAL back into the main file first so nothing is left behind.
+	_, _ = db.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
+	return db.Close()
+}
 
 // DataDir is the directory where the database file and related data are stored.
 var DataDir string
@@ -19,19 +45,17 @@ var DataDir string
 // InitDatabase initializes the local SQLite database, creates schema tables, and runs migrations.
 func InitDatabase(dbPath string) error {
 	DataDir = filepath.Dir(dbPath)
-	if DB != nil {
-		oldDB := DB
-		DB = nil
-		go func() {
-			_ = oldDB.Close()
-		}()
-	}
-	var err error
 	// modernc.org/sqlite uses the "sqlite" driver name
-	DB, err = sql.Open("sqlite", dbPath)
+	newDB, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		return fmt.Errorf("failed to open database: %w", err)
 	}
+	// Publish the new handle before closing the old one, so concurrent callers
+	// never observe nil. Close waits for in-flight queries on the old handle.
+	if oldDB := dbHandle.Swap(newDB); oldDB != nil && oldDB != newDB {
+		_ = oldDB.Close()
+	}
+	DB := newDB
 
 	// Single writer: required for modernc/sqlite to avoid SQLITE_BUSY
 	DB.SetMaxOpenConns(1)
@@ -413,11 +437,11 @@ func InitDatabase(dbPath string) error {
 
 // EnsureColumn checks if a column exists in a table, and adds it if it is missing.
 func EnsureColumn(tableName, columnName, columnDefinition string) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
 
-	rows, err := DB.Query(fmt.Sprintf("PRAGMA table_info(%s);", tableName))
+	rows, err := DB().Query(fmt.Sprintf("PRAGMA table_info(%s);", tableName))
 	if err != nil {
 		return err
 	}
@@ -447,7 +471,7 @@ func EnsureColumn(tableName, columnName, columnDefinition string) error {
 
 	if !exists {
 		alterQuery := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s;", tableName, columnName, columnDefinition)
-		_, err = DB.Exec(alterQuery)
+		_, err = DB().Exec(alterQuery)
 		if err != nil {
 			return fmt.Errorf("failed to add column %s to %s: %w", columnName, tableName, err)
 		}

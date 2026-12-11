@@ -5,10 +5,10 @@ import "fmt"
 // ResetSessionForEnvelope applies an authenticated reset and records its
 // receipt atomically, so a failed receipt cannot reset a later session on retry.
 func ResetSessionForEnvelope(peerID, envelopeHash string) error {
-	if DB == nil || peerID == "" || envelopeHash == "" {
+	if DB() == nil || peerID == "" || envelopeHash == "" {
 		return fmt.Errorf("database, peer ID and envelope hash are required")
 	}
-	tx, err := DB.Begin()
+	tx, err := DB().Begin()
 	if err != nil {
 		return err
 	}

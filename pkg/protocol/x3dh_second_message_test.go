@@ -20,7 +20,7 @@ import (
 // "X3DH handshake cooldown active". It must wait and then use the session.
 func TestSecondMessageDuringFirstX3DHWaitsForSession(t *testing.T) {
 	require.NoError(t, store.InitDatabase(filepath.Join(t.TempDir(), "storage.db")))
-	t.Cleanup(func() { _ = store.DB.Close() })
+	t.Cleanup(func() { _ = store.DB().Close() })
 	mn := mocknet.New()
 	t.Cleanup(func() { _ = mn.Close() })
 	alice, err := mn.GenPeer()

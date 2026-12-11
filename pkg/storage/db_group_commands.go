@@ -8,14 +8,14 @@ import (
 )
 
 func createGroupControlSchema() error {
-	_, err := DB.Exec(`CREATE TABLE IF NOT EXISTS group_command_receipts (
+	_, err := DB().Exec(`CREATE TABLE IF NOT EXISTS group_command_receipts (
 		group_id TEXT NOT NULL, command_id TEXT NOT NULL, sender_id TEXT NOT NULL,
 		action TEXT NOT NULL, target TEXT NOT NULL, command_timestamp INTEGER NOT NULL,
 		PRIMARY KEY (group_id, command_id));`)
 	if err != nil {
 		return err
 	}
-	_, err = DB.Exec(`CREATE TABLE IF NOT EXISTS group_command_outbox (
+	_, err = DB().Exec(`CREATE TABLE IF NOT EXISTS group_command_outbox (
 		group_id TEXT NOT NULL, recipient_id TEXT NOT NULL, command_id TEXT NOT NULL,
 		delivery_kind TEXT NOT NULL DEFAULT 'control', command_timestamp INTEGER NOT NULL, payload TEXT NOT NULL,
 		created_at INTEGER NOT NULL DEFAULT (unixepoch()),
@@ -27,10 +27,10 @@ func createGroupControlSchema() error {
 // recipient. The sender retries these rows until SendMessage has either reached
 // the peer directly or been accepted by an offline mailbox relay.
 func QueueGroupCommandDelivery(groupID, recipientID, commandID string, timestamp int64, payload string) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
-	_, err := DB.Exec(`INSERT OR IGNORE INTO group_command_outbox
+	_, err := DB().Exec(`INSERT OR IGNORE INTO group_command_outbox
 		(group_id, recipient_id, command_id, command_timestamp, payload) VALUES (?, ?, ?, ?, ?)`,
 		groupID, recipientID, commandID, timestamp, payload)
 	return err
@@ -46,10 +46,10 @@ type PendingGroupCommandDelivery struct {
 }
 
 func PendingGroupCommandDeliveries(groupID, recipientID string) ([]PendingGroupCommandDelivery, error) {
-	if DB == nil {
+	if DB() == nil {
 		return nil, fmt.Errorf("database not initialized")
 	}
-	rows, err := DB.Query(`SELECT group_id, recipient_id, command_id, delivery_kind, command_timestamp, payload
+	rows, err := DB().Query(`SELECT group_id, recipient_id, command_id, delivery_kind, command_timestamp, payload
 		FROM group_command_outbox WHERE group_id = ? AND recipient_id = ?
 		ORDER BY command_timestamp ASC, command_id ASC, CASE delivery_kind WHEN 'invite' THEN 0 ELSE 1 END`, groupID, recipientID)
 	if err != nil {
@@ -68,19 +68,19 @@ func PendingGroupCommandDeliveries(groupID, recipientID string) ([]PendingGroupC
 }
 
 func DeleteGroupCommandDelivery(groupID, recipientID, commandID, kind string) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
-	_, err := DB.Exec(`DELETE FROM group_command_outbox WHERE group_id = ? AND recipient_id = ? AND command_id = ? AND delivery_kind = ?`,
+	_, err := DB().Exec(`DELETE FROM group_command_outbox WHERE group_id = ? AND recipient_id = ? AND command_id = ? AND delivery_kind = ?`,
 		groupID, recipientID, commandID, kind)
 	return err
 }
 
 func PendingGroupCommandGroups() ([]string, error) {
-	if DB == nil {
+	if DB() == nil {
 		return nil, fmt.Errorf("database not initialized")
 	}
-	rows, err := DB.Query(`SELECT DISTINCT group_id FROM group_command_outbox ORDER BY group_id`)
+	rows, err := DB().Query(`SELECT DISTINCT group_id FROM group_command_outbox ORDER BY group_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -97,11 +97,11 @@ func PendingGroupCommandGroups() ([]string, error) {
 }
 
 func LatestGroupCommandTimestamp(groupID, senderID string) (int64, error) {
-	if DB == nil {
+	if DB() == nil {
 		return 0, fmt.Errorf("database not initialized")
 	}
 	var timestamp int64
-	err := DB.QueryRow(`SELECT COALESCE(MAX(command_timestamp), 0) FROM group_command_receipts WHERE group_id = ? AND sender_id = ?`, groupID, senderID).Scan(&timestamp)
+	err := DB().QueryRow(`SELECT COALESCE(MAX(command_timestamp), 0) FROM group_command_receipts WHERE group_id = ? AND sender_id = ?`, groupID, senderID).Scan(&timestamp)
 	return timestamp, err
 }
 
@@ -137,10 +137,10 @@ func deleteGroupState(tx *sql.Tx, groupID string) error {
 // SaveJoinedGroup persists metadata, current membership and a newly generated
 // local key together; callers subscribe only after this transaction succeeds.
 func SaveJoinedGroup(meta GroupMetadata, members []GroupMemberV2, localKey []byte) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
-	tx, err := DB.Begin()
+	tx, err := DB().Begin()
 	if err != nil {
 		return err
 	}
@@ -168,10 +168,10 @@ func SaveJoinedGroup(meta GroupMetadata, members []GroupMemberV2, localKey []byt
 // and consumes the signed command ID in one transaction. A failed transaction is
 // retryable. An exact successful duplicate is acknowledged without side effects.
 func ApplyGroupCommand(groupID, commandID, senderID, action, target, localID string, timestamp int64, rotatedKey []byte, localDeliveryPayload ...string) (applied bool, err error) {
-	if DB == nil {
+	if DB() == nil {
 		return false, fmt.Errorf("database not initialized")
 	}
-	tx, err := DB.Begin()
+	tx, err := DB().Begin()
 	if err != nil {
 		return false, err
 	}

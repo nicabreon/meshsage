@@ -26,7 +26,7 @@ import (
 func regressionDB(t *testing.T) {
 	t.Helper()
 	require.NoError(t, store.InitDatabase(":memory:"))
-	t.Cleanup(func() { _ = store.DB.Close() })
+	t.Cleanup(func() { _ = store.DB().Close() })
 }
 
 func regressionHost(t *testing.T) host.Host {
@@ -201,7 +201,7 @@ func TestGroupKeyRequestWaitsForRevocationSnapshot(t *testing.T) {
 	case <-time.After(25 * time.Millisecond):
 	}
 
-	_, err := store.DB.Exec(`DELETE FROM group_members_v2 WHERE group_id = ? AND peer_id = ?`, "key-race", member.String())
+	_, err := store.DB().Exec(`DELETE FROM group_members_v2 WHERE group_id = ? AND peer_id = ?`, "key-race", member.String())
 	require.NoError(t, err)
 	require.NoError(t, store.SaveGroupLocalKey("key-race", rotatedKey))
 	stateLock.Unlock()
@@ -309,7 +309,7 @@ func TestGroupMetadataSignatureCoversType(t *testing.T) {
 func TestGroupControlReplayProtectionPersistsAcrossRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "group-commands.db")
 	require.NoError(t, store.InitDatabase(path))
-	t.Cleanup(func() { _ = store.DB.Close() })
+	t.Cleanup(func() { _ = store.DB().Close() })
 	creator := regressionHost(t)
 	priv := creator.Peerstore().PrivKey(creator.ID())
 	_, member := regressionIdentity(t)
@@ -440,7 +440,7 @@ func TestGroupControlFailureRetainsAuthorizationAndAllowsSameCommandRetry(t *tes
 				"key rotation":        `CREATE TRIGGER reject_group BEFORE INSERT ON group_local_keys BEGIN SELECT RAISE(ABORT, 'fixture key failure'); END`,
 				"receipt persistence": `CREATE TRIGGER reject_group BEFORE INSERT ON group_command_receipts BEGIN SELECT RAISE(ABORT, 'fixture receipt failure'); END`,
 			}[failure]
-			_, err := store.DB.Exec(trigger)
+			_, err := store.DB().Exec(trigger)
 			require.NoError(t, err)
 			require.False(t, processGroupControlMessage(context.Background(), creator, "atomic-admin", remove))
 			require.True(t, isGroupMember("atomic-admin", member.String()))
@@ -448,9 +448,9 @@ func TestGroupControlFailureRetainsAuthorizationAndAllowsSameCommandRetry(t *tes
 			require.NoError(t, err)
 			require.Equal(t, key, remaining)
 			var receipts int
-			require.NoError(t, store.DB.QueryRow(`SELECT COUNT(*) FROM group_command_receipts WHERE command_id = ?`, remove.CommandID).Scan(&receipts))
+			require.NoError(t, store.DB().QueryRow(`SELECT COUNT(*) FROM group_command_receipts WHERE command_id = ?`, remove.CommandID).Scan(&receipts))
 			require.Zero(t, receipts)
-			_, err = store.DB.Exec(`DROP TRIGGER reject_group`)
+			_, err = store.DB().Exec(`DROP TRIGGER reject_group`)
 			require.NoError(t, err)
 			require.True(t, processGroupControlMessage(context.Background(), creator, "atomic-admin", remove), "same signed command must be retryable after rollback")
 			require.False(t, isGroupMember("atomic-admin", member.String()))
@@ -470,12 +470,12 @@ func TestGroupDisbandFailureDoesNotConsumeCommand(t *testing.T) {
 	creator := regressionHost(t)
 	regressionGroup(t, "disband-retry", "UNSECURE", creator.ID(), creator.ID())
 	command := regressionSignedGroup(t, "disband-retry", "GCMD:DISBAND:", creator.Peerstore().PrivKey(creator.ID()), creator.ID())
-	_, err := store.DB.Exec(`CREATE TRIGGER reject_disband BEFORE DELETE ON group_metadata BEGIN SELECT RAISE(ABORT, 'fixture disband failure'); END`)
+	_, err := store.DB().Exec(`CREATE TRIGGER reject_disband BEFORE DELETE ON group_metadata BEGIN SELECT RAISE(ABORT, 'fixture disband failure'); END`)
 	require.NoError(t, err)
 	require.False(t, processGroupControlMessage(context.Background(), creator, "disband-retry", command))
 	_, err = store.LoadGroupMetadata("disband-retry")
 	require.NoError(t, err)
-	_, err = store.DB.Exec(`DROP TRIGGER reject_disband`)
+	_, err = store.DB().Exec(`DROP TRIGGER reject_disband`)
 	require.NoError(t, err)
 	require.True(t, processGroupControlMessage(context.Background(), creator, "disband-retry", command))
 	_, err = store.LoadGroupMetadata("disband-retry")
@@ -492,7 +492,7 @@ func TestGroupJoinFailureRollsBackMetadataMembershipAndKey(t *testing.T) {
 			meta := store.GroupMetadata{GroupID: "join-retry", GroupAlias: "@join-retry", CreatorID: creator.String(), GroupType: "SECURE"}
 			members := []store.GroupMemberV2{{PeerID: creator.String(), Role: "CREATOR"}, {PeerID: member.String(), Role: "MEMBER"}}
 			key := bytes.Repeat([]byte{6}, 32)
-			_, err := store.DB.Exec("CREATE TRIGGER reject_join BEFORE INSERT ON " + table + " BEGIN SELECT RAISE(ABORT, 'fixture join failure'); END")
+			_, err := store.DB().Exec("CREATE TRIGGER reject_join BEFORE INSERT ON " + table + " BEGIN SELECT RAISE(ABORT, 'fixture join failure'); END")
 			require.NoError(t, err)
 			require.Error(t, store.SaveJoinedGroup(meta, members, key))
 			_, err = store.LoadGroupMetadata(meta.GroupID)
@@ -502,7 +502,7 @@ func TestGroupJoinFailureRollsBackMetadataMembershipAndKey(t *testing.T) {
 			require.Empty(t, savedMembers)
 			_, err = store.GetGroupLocalKey(meta.GroupID)
 			require.ErrorIs(t, err, sql.ErrNoRows)
-			_, err = store.DB.Exec(`DROP TRIGGER reject_join`)
+			_, err = store.DB().Exec(`DROP TRIGGER reject_join`)
 			require.NoError(t, err)
 			require.NoError(t, store.SaveJoinedGroup(meta, members, key))
 			require.True(t, isGroupMember(meta.GroupID, member.String()))
@@ -537,7 +537,7 @@ func TestGroupInvitationRejectsRevokedRecipientAndUnreadableKey(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(payload, "GINVITE:")), &invitation))
 	require.Contains(t, invitation.Members, member.String())
 	require.Equal(t, base64.StdEncoding.EncodeToString(key), invitation.GKey)
-	_, err = store.DB.Exec(`UPDATE group_local_keys SET sender_key = 'enc:corrupt' WHERE group_id = ?`, groupID)
+	_, err = store.DB().Exec(`UPDATE group_local_keys SET sender_key = 'enc:corrupt' WHERE group_id = ?`, groupID)
 	require.NoError(t, err)
 	_, err = BuildGroupInvitation(creator, groupID, member.String())
 	require.Error(t, err, "never construct an invite after key read failure")
@@ -561,26 +561,26 @@ func TestGroupReceiveCommitsMessageAndSenderKeyTogetherAndDeduplicatesAfterResta
 	gMsg := regressionSignedGroup(t, "atomic-receive", ciphertext, senderPriv, senderID)
 	session := &GroupSession{Host: h}
 
-	_, err = store.DB.Exec(`CREATE TRIGGER reject_group_message BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'fixture message failure'); END`)
+	_, err = store.DB().Exec(`CREATE TRIGGER reject_group_message BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'fixture message failure'); END`)
 	require.NoError(t, err)
 	require.False(t, dispatchGroupMessage(context.Background(), session, "atomic-receive", gMsg, "envelope-1"))
 	unchanged, err := store.GetGroupSenderKey("atomic-receive", senderID.String())
 	require.NoError(t, err)
 	require.Equal(t, activeKey, unchanged, "failed message persistence must preserve the sender key")
 	var count int
-	require.NoError(t, store.DB.QueryRow(`SELECT COUNT(*) FROM messages WHERE msg_type = 'group'`).Scan(&count))
+	require.NoError(t, store.DB().QueryRow(`SELECT COUNT(*) FROM messages WHERE msg_type = 'group'`).Scan(&count))
 	require.Zero(t, count)
-	_, err = store.DB.Exec(`DROP TRIGGER reject_group_message`)
+	_, err = store.DB().Exec(`DROP TRIGGER reject_group_message`)
 	require.NoError(t, err)
-	_, err = store.DB.Exec(`CREATE TRIGGER reject_group_key BEFORE INSERT ON group_sender_keys BEGIN SELECT RAISE(ABORT, 'fixture sender-key failure'); END`)
+	_, err = store.DB().Exec(`CREATE TRIGGER reject_group_key BEFORE INSERT ON group_sender_keys BEGIN SELECT RAISE(ABORT, 'fixture sender-key failure'); END`)
 	require.NoError(t, err)
 	require.False(t, dispatchGroupMessage(context.Background(), session, "atomic-receive", gMsg, "envelope-1"))
 	unchanged, err = store.GetGroupSenderKey("atomic-receive", senderID.String())
 	require.NoError(t, err)
 	require.Equal(t, activeKey, unchanged)
-	require.NoError(t, store.DB.QueryRow(`SELECT COUNT(*) FROM messages WHERE msg_type = 'group'`).Scan(&count))
+	require.NoError(t, store.DB().QueryRow(`SELECT COUNT(*) FROM messages WHERE msg_type = 'group'`).Scan(&count))
 	require.Zero(t, count, "sender-key failure must roll back message insertion")
-	_, err = store.DB.Exec(`DROP TRIGGER reject_group_key`)
+	_, err = store.DB().Exec(`DROP TRIGGER reject_group_key`)
 	require.NoError(t, err)
 
 	deliveries := 0
@@ -600,7 +600,7 @@ func TestGroupReceiveCommitsMessageAndSenderKeyTogetherAndDeduplicatesAfterResta
 	afterDuplicate, err := store.GetGroupSenderKey("atomic-receive", senderID.String())
 	require.NoError(t, err)
 	require.Equal(t, advanced, afterDuplicate, "persisted duplicate must not ratchet again")
-	require.NoError(t, store.DB.QueryRow(`SELECT COUNT(*) FROM messages WHERE msg_type = 'group'`).Scan(&count))
+	require.NoError(t, store.DB().QueryRow(`SELECT COUNT(*) FROM messages WHERE msg_type = 'group'`).Scan(&count))
 	require.Equal(t, 1, count)
 	require.Equal(t, 1, deliveries, "persisted duplicate must not notify the UI again")
 }

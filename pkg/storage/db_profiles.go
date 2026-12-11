@@ -8,7 +8,7 @@ import (
 
 // SavePeerProfile stores or updates a cached peer profile record.
 func SavePeerProfile(peerID, displayName, avatarCID, avatarKey, localPath string) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
 
@@ -33,7 +33,7 @@ func SavePeerProfile(peerID, displayName, avatarCID, avatarKey, localPath string
 		}
 	}
 
-	_, err = DB.Exec(`
+	_, err = DB().Exec(`
 		INSERT OR REPLACE INTO profile_store (peer_id, display_name, avatar_cid, avatar_key, local_path, updated_at)
 		VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
 		peerID, displayName, avatarCID, avatarKey, localPath)
@@ -45,10 +45,10 @@ func SavePeerProfile(peerID, displayName, avatarCID, avatarKey, localPath string
 // existing row: SavePeerProfile uses INSERT OR REPLACE, which resets
 // publish_ts to 0 and silently disables profile replay protection.
 func EnsurePeerProfileRow(peerID string) error {
-	if DB == nil {
+	if DB() == nil {
 		return fmt.Errorf("database not initialized")
 	}
-	_, err := DB.Exec(`
+	_, err := DB().Exec(`
 		INSERT OR IGNORE INTO profile_store (peer_id, display_name, avatar_cid, avatar_key, local_path, updated_at)
 		VALUES (?, '', '', '', '', CURRENT_TIMESTAMP)`,
 		peerID)
@@ -66,10 +66,10 @@ func EnsurePeerProfileRow(peerID string) error {
 // stored key. The cached local_path only survives while the avatar CID is
 // unchanged — it belongs to that exact avatar version.
 func SavePeerProfilePublish(peerID, displayName, avatarCID string, publishTS int64) (bool, error) {
-	if DB == nil {
+	if DB() == nil {
 		return false, fmt.Errorf("database not initialized")
 	}
-	res, err := DB.Exec(`
+	res, err := DB().Exec(`
 		INSERT INTO profile_store (peer_id, display_name, avatar_cid, avatar_key, local_path, publish_ts, updated_at)
 		VALUES (?, ?, ?, '', '', ?, CURRENT_TIMESTAMP)
 		ON CONFLICT(peer_id) DO UPDATE SET
@@ -114,10 +114,10 @@ func SavePeerProfilePublish(peerID, displayName, avatarCID string, publishTS int
 // still identify the same avatar version; a new avatar version gets ” so a
 // failed replacement download can never keep displaying the old photo.
 func SavePeerProfileUpdate(peerID, displayName, avatarCID, avatarKey, localPath string, publishTS int64) (bool, error) {
-	if DB == nil {
+	if DB() == nil {
 		return false, fmt.Errorf("database not initialized")
 	}
-	res, err := DB.Exec(`
+	res, err := DB().Exec(`
 		INSERT INTO profile_store (peer_id, display_name, avatar_cid, avatar_key, local_path, publish_ts, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
 		ON CONFLICT(peer_id) DO UPDATE SET
@@ -155,10 +155,10 @@ func SavePeerProfileUpdate(peerID, displayName, avatarCID, avatarKey, localPath 
 
 // GetPeerProfile loads a cached peer profile record.
 func GetPeerProfile(peerID string) (displayName, avatarCID, avatarKey, localPath string, err error) {
-	if DB == nil {
+	if DB() == nil {
 		return "", "", "", "", fmt.Errorf("database not initialized")
 	}
-	row := DB.QueryRow("SELECT display_name, avatar_cid, avatar_key, local_path FROM profile_store WHERE peer_id = ?", peerID)
+	row := DB().QueryRow("SELECT display_name, avatar_cid, avatar_key, local_path FROM profile_store WHERE peer_id = ?", peerID)
 	err = row.Scan(&displayName, &avatarCID, &avatarKey, &localPath)
 	if err != nil {
 		return
@@ -189,10 +189,10 @@ func GetPeerProfile(peerID string) (displayName, avatarCID, avatarKey, localPath
 // This prevents an older asynchronous download from attaching its file to a
 // newer profile revision.
 func UpdatePeerProfileAvatarPath(peerID, avatarCID, avatarKey, localPath string) (bool, error) {
-	if DB == nil {
+	if DB() == nil {
 		return false, fmt.Errorf("database not initialized")
 	}
-	result, err := DB.Exec(`
+	result, err := DB().Exec(`
 		UPDATE profile_store
 		SET local_path = ?, updated_at = CURRENT_TIMESTAMP
 		WHERE peer_id = ? AND avatar_cid = ? AND avatar_key = ?`,

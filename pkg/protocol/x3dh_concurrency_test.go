@@ -41,8 +41,8 @@ func runCrossedX3DHCase(t *testing.T, firstArrival string, concurrentStart bool)
 	dbPath := filepath.Join(t.TempDir(), "storage.db")
 	require.NoError(t, store.InitDatabase(dbPath))
 	t.Cleanup(func() {
-		if store.DB != nil {
-			_ = store.DB.Close()
+		if store.DB() != nil {
+			_ = store.DB().Close()
 		}
 	})
 	mn := mocknet.New()
@@ -162,8 +162,8 @@ func runCrossedX3DHCase(t *testing.T, firstArrival string, concurrentStart bool)
 	}
 
 	// Restart storage after one X3DH commit and before the other arrives.
-	require.NoError(t, store.DB.Close())
-	store.DB = nil
+	require.NoError(t, store.DB().Close())
+	store.SetDB(nil)
 	require.NoError(t, store.InitDatabase(dbPath))
 	if firstArrival == "alice" {
 		deliverBobFirst()
@@ -228,8 +228,8 @@ func runCrossedX3DHCase(t *testing.T, firstArrival string, concurrentStart bool)
 	// delayed losing-epoch wire. A successful archive trial must not promote it.
 	activeBeforeDelayed, err := store.LoadSessionState(rotationReceiver.ID().String())
 	require.NoError(t, err)
-	require.NoError(t, store.DB.Close())
-	store.DB = nil
+	require.NoError(t, store.DB().Close())
+	store.SetDB(nil)
 	require.NoError(t, store.InitDatabase(dbPath))
 	if aliceIsPrimary {
 		require.True(t, ProcessSecureEnvelope(aliceReceiveCtx, alice, bob.ID(), bobDelayed, ""), "Alice must decrypt Bob's delayed losing-epoch DR after restart")
@@ -278,7 +278,7 @@ func runCrossedX3DHCase(t *testing.T, firstArrival string, concurrentStart bool)
 		"crossed-alice-second", "crossed-bob-second", "crossed-primary-rotation", "crossed-ratchet-response", "crossed-post-restart",
 	} {
 		var count int
-		require.NoError(t, store.DB.QueryRow(`SELECT COUNT(*) FROM messages WHERE msg_id = ?`, id).Scan(&count), fmt.Sprintf("count message %s", id))
+		require.NoError(t, store.DB().QueryRow(`SELECT COUNT(*) FROM messages WHERE msg_id = ?`, id).Scan(&count), fmt.Sprintf("count message %s", id))
 		if count != 1 {
 			t.Fatalf("message %s persisted %d times, want exactly once", id, count)
 		}

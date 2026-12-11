@@ -420,8 +420,8 @@ func worker(role, dir, relay, ready, stop, target, addr, message, result string)
 		return err
 	}
 	defer func() {
-		if corestore.DB != nil {
-			_ = corestore.DB.Close()
+		if corestore.DB() != nil {
+			_ = corestore.DB().Close()
 		}
 	}()
 
@@ -806,7 +806,7 @@ func serveMessages(ctx context.Context, h host.Host, stop, dataDir string) error
 					return nil
 				}
 			}
-			rows, err := corestore.DB.Query(`SELECT content, COUNT(*) FROM messages GROUP BY content`)
+			rows, err := corestore.DB().Query(`SELECT content, COUNT(*) FROM messages GROUP BY content`)
 			if err != nil {
 				return err
 			}
@@ -838,7 +838,7 @@ func serveMessages(ctx context.Context, h host.Host, stop, dataDir string) error
 
 func contentCount(content string) (int, error) {
 	var count int
-	err := corestore.DB.QueryRow(`SELECT COUNT(*) FROM messages WHERE content = ?`, content).Scan(&count)
+	err := corestore.DB().QueryRow(`SELECT COUNT(*) FROM messages WHERE content = ?`, content).Scan(&count)
 	return count, err
 }
 
