@@ -3,8 +3,10 @@ package protocol
 import (
 	"bufio"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -22,13 +24,56 @@ const (
 	// PEXProtocolID exchanges healthy infrastructure/relay peer addresses so
 	// clients learn additional relays dynamically without relying on a single
 	// hardcoded seed.
-	PEXProtocolID     = "/meshsage/pex/1.0.0"
-	maxPEXPeers       = 16
-	maxPEXAddrsPeer   = 6
-	maxPEXPayload     = 16 * 1024
-	pexMinPeerSpacing = 30 * time.Second
-	maxPEXRateEntries = 2048
+	PEXProtocolID        = "/meshsage/pex/1.0.0"
+	maxPEXPeers          = 16
+	maxPEXPeersPerSubnet = 2
+	maxPEXAddrsPeer      = 6
+	maxPEXPayload        = 16 * 1024
+	pexMinPeerSpacing    = 30 * time.Second
+	maxPEXRateEntries    = 2048
 )
+
+// relaySubnetKey extracts a coarse subnet bucket (IPv4 /24 or IPv6 /48) from a
+// relay's public multiaddresses to defend against single-subnet Sybil/Eclipse floods.
+func relaySubnetKey(addrs []multiaddr.Multiaddr) string {
+	for _, ma := range addrs {
+		if ma == nil {
+			continue
+		}
+		if v4, err := ma.ValueForProtocol(multiaddr.P_IP4); err == nil {
+			if ip := net.ParseIP(v4).To4(); ip != nil {
+				return fmt.Sprintf("v4:%d.%d.%d", ip[0], ip[1], ip[2])
+			}
+		}
+		if v6, err := ma.ValueForProtocol(multiaddr.P_IP6); err == nil {
+			if ip := net.ParseIP(v6).To16(); ip != nil && ip.To4() == nil {
+				return "v6:" + hex.EncodeToString(ip[:6])
+			}
+		}
+	}
+	return ""
+}
+
+// filterDiversePEXRelays caps how many unsigned PEX relays may be accepted from
+// the same IPv4 /24 or IPv6 /48 subnet to mitigate Sybil/Eclipse attacks.
+func filterDiversePEXRelays(relays []peer.AddrInfo, maxPerSubnet int) []peer.AddrInfo {
+	if maxPerSubnet <= 0 {
+		return relays
+	}
+	counts := make(map[string]int, len(relays))
+	out := make([]peer.AddrInfo, 0, len(relays))
+	for _, info := range relays {
+		key := relaySubnetKey(info.Addrs)
+		if key != "" {
+			if counts[key] >= maxPerSubnet {
+				continue
+			}
+			counts[key]++
+		}
+		out = append(out, info)
+	}
+	return out
+}
 
 var (
 	pexRateMu      sync.Mutex
@@ -98,6 +143,7 @@ func collectConnectedPEXRelays(h host.Host, exclude peer.ID) []PEXPeer {
 		return nil
 	}
 	ranked := GlobalRelayHealth.RankPeers(h.Network().Peers())
+	subnetCounts := make(map[string]int)
 	var out []PEXPeer
 	for _, p := range ranked {
 		if len(out) >= maxPEXPeers {
@@ -112,9 +158,22 @@ func collectConnectedPEXRelays(h host.Host, exclude peer.ID) []PEXPeer {
 		if !isPeerInfrastructure(h, p) {
 			continue
 		}
-		addrs := filterShareableRelayAddrs(h.Peerstore().Addrs(p))
+		rawAddrs := h.Peerstore().Addrs(p)
+		addrs := filterShareableRelayAddrs(rawAddrs)
 		if len(addrs) == 0 {
 			continue
+		}
+		var parsed []multiaddr.Multiaddr
+		for _, a := range addrs {
+			if ma, err := multiaddr.NewMultiaddr(a); err == nil {
+				parsed = append(parsed, ma)
+			}
+		}
+		if key := relaySubnetKey(parsed); key != "" {
+			if subnetCounts[key] >= maxPEXPeersPerSubnet {
+				continue
+			}
+			subnetCounts[key]++
 		}
 		out = append(out, PEXPeer{ID: p.String(), Addrs: addrs})
 	}
@@ -217,8 +276,12 @@ func FetchPEXRelays(ctx context.Context, h host.Host, remote peer.ID) ([]peer.Ad
 		if len(validAddrs) == 0 {
 			continue
 		}
-		h.Peerstore().AddAddrs(pid, validAddrs, peerstore.AddressTTL)
 		learned = append(learned, peer.AddrInfo{ID: pid, Addrs: validAddrs})
+	}
+
+	learned = filterDiversePEXRelays(learned, maxPEXPeersPerSubnet)
+	for _, info := range learned {
+		h.Peerstore().AddAddrs(info.ID, info.Addrs, peerstore.AddressTTL)
 	}
 
 	if len(learned) > 0 {

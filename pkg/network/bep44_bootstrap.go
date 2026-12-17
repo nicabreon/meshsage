@@ -89,6 +89,9 @@ func VerifyBEP44Mutable(pub ed25519.PublicKey, salt []byte, seq int64, value, si
 // FetchBEP44Mutable performs a bounded, read-only BitTorrent Mainline DHT
 // KRPC `get` query (control plane only) for the mutable record owned by `pub`.
 func FetchBEP44Mutable(ctx context.Context, routers []string, pub ed25519.PublicKey, salt []byte) ([]byte, int64, error) {
+	if !IsPublicBackupEnabled() {
+		return nil, 0, ErrPublicBackupDisabled
+	}
 	target, err := ComputeBEP44Target(pub, salt)
 	if err != nil {
 		return nil, 0, err
@@ -253,6 +256,9 @@ func (r *BootstrapFallbackResolver) ResolveIfNeeded(ctx context.Context, activeS
 	}
 	if len(r.publisherPub) != ed25519.PublicKeySize {
 		return nil, nil
+	}
+	if !IsPublicBackupEnabled() {
+		return r.CachedSeeds(), ErrPublicBackupDisabled
 	}
 
 	r.mu.Lock()

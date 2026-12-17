@@ -100,3 +100,30 @@ func TestPEXRateLimitsRepeatedRequestsFromSamePeer(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, learned, 1)
 }
+
+func TestPEXSubnetDiversityCapsSameSubnetSybilFlood(t *testing.T) {
+	mustMA := func(s string) []multiaddr.Multiaddr {
+		ma, err := multiaddr.NewMultiaddr(s)
+		require.NoError(t, err)
+		return []multiaddr.Multiaddr{ma}
+	}
+
+	candidates := []peer.AddrInfo{
+		{ID: peer.ID("sybil-1"), Addrs: mustMA("/ip4/203.0.113.10/udp/4004/quic-v1")},
+		{ID: peer.ID("sybil-2"), Addrs: mustMA("/ip4/203.0.113.11/udp/4004/quic-v1")},
+		{ID: peer.ID("sybil-3"), Addrs: mustMA("/ip4/203.0.113.12/udp/4004/quic-v1")},
+		{ID: peer.ID("sybil-4"), Addrs: mustMA("/ip4/203.0.113.13/udp/4004/quic-v1")},
+		{ID: peer.ID("other-v4"), Addrs: mustMA("/ip4/198.51.100.7/udp/4004/quic-v1")},
+		{ID: peer.ID("v6-a"), Addrs: mustMA("/ip6/2001:db8:abcd::1/udp/4004/quic-v1")},
+		{ID: peer.ID("v6-b"), Addrs: mustMA("/ip6/2001:db8:abcd::2/udp/4004/quic-v1")},
+		{ID: peer.ID("v6-c"), Addrs: mustMA("/ip6/2001:db8:abcd::3/udp/4004/quic-v1")},
+	}
+
+	diverse := filterDiversePEXRelays(candidates, maxPEXPeersPerSubnet)
+	gotIDs := make([]peer.ID, 0, len(diverse))
+	for _, info := range diverse {
+		gotIDs = append(gotIDs, info.ID)
+	}
+	require.Equal(t, []peer.ID{"sybil-1", "sybil-2", "other-v4", "v6-a", "v6-b"}, gotIDs,
+		"at most 2 unsigned PEX relays per IPv4 /24 or IPv6 /48 subnet may be accepted")
+}

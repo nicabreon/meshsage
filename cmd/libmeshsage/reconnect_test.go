@@ -17,6 +17,8 @@ import (
 	"github.com/libp2p/go-libp2p/core/protocol"
 	mocknet "github.com/libp2p/go-libp2p/p2p/net/mock"
 	"github.com/multiformats/go-multiaddr"
+	corenet "github.com/nicabreon/meshsage/pkg/network"
+	coreproto "github.com/nicabreon/meshsage/pkg/protocol"
 	"github.com/stretchr/testify/require"
 )
 
@@ -467,4 +469,47 @@ func TestHasHealthyRelayQuorum(t *testing.T) {
 	require.True(t, hasHealthyRelayQuorum(targets, func(id peer.ID) bool { return id == "r1" || id == "r3" }, 2))
 	require.True(t, hasHealthyRelayQuorum([]peer.AddrInfo{{ID: "only"}}, func(id peer.ID) bool { return id == "only" }, 2))
 	require.False(t, hasHealthyRelayQuorum(nil, func(peer.ID) bool { return true }, 2))
+}
+
+func TestBuildBootstrapTargetsPrioritizesTrustedSeedsOverPEXAndSyncsGater(t *testing.T) {
+	mn := mocknet.New()
+	t.Cleanup(func() {
+		_ = mn.Close()
+		setCustomBootstrapSeeds(nil)
+		setDynamicBootstrapSeeds(nil)
+		bootstrapRegistryMu.Lock()
+		learnedBootstrapRelays = nil
+		bootstrapRegistryMu.Unlock()
+		corenet.ClearEvictedRelays()
+	})
+
+	selfPeer, err := mn.GenPeer()
+	require.NoError(t, err)
+	trustedDynamic, err := mn.GenPeer()
+	require.NoError(t, err)
+	pexFast, err := mn.GenPeer()
+	require.NoError(t, err)
+	pexDead, err := mn.GenPeer()
+	require.NoError(t, err)
+
+	setDynamicBootstrapSeeds([]string{"/ip4/203.0.113.1/udp/4004/quic-v1/p2p/" + trustedDynamic.ID().String()})
+
+	fastAddr, err := multiaddr.NewMultiaddr("/ip4/198.51.100.10/udp/4004/quic-v1")
+	require.NoError(t, err)
+	deadAddr, err := multiaddr.NewMultiaddr("/ip4/198.51.100.11/udp/4004/quic-v1")
+	require.NoError(t, err)
+	addLearnedBootstrapRelay(peer.AddrInfo{ID: pexFast.ID(), Addrs: []multiaddr.Multiaddr{fastAddr}})
+	addLearnedBootstrapRelay(peer.AddrInfo{ID: pexDead.ID(), Addrs: []multiaddr.Multiaddr{deadAddr}})
+
+	// Give unsigned PEX peer a great synthetic score, and fail pexDead 6 times.
+	coreproto.GlobalRelayHealth.RecordSuccess(pexFast.ID(), 5*time.Millisecond)
+	for i := 0; i < 6; i++ {
+		coreproto.GlobalRelayHealth.RecordFailure(pexDead.ID())
+	}
+
+	targets := buildBootstrapTargets(nil, "", selfPeer.ID())
+	require.Len(t, targets, 2)
+	require.Equal(t, trustedDynamic.ID(), targets[0].ID, "trusted/signed dynamic seed must always rank ahead of unsigned PEX relay")
+	require.Equal(t, pexFast.ID(), targets[1].ID)
+	require.True(t, corenet.IsRelayEvicted(pexDead.ID()), "evicted PEX relay must be marked evicted in gater")
 }

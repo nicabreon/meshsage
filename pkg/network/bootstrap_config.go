@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -48,7 +49,27 @@ var (
 	ErrSeedBundleEmpty       = errors.New("signed seed bundle contains no valid supported seeds")
 	ErrBEP44SaltTooLong      = errors.New("BEP-44 salt exceeds 64-byte specification limit")
 	ErrBootstrapCooldown     = errors.New("bootstrap fallback lookup cooldown active")
+	ErrPublicBackupDisabled  = errors.New("public backup networks (BEP-44 DHT / Nostr) disabled by privacy setting")
 )
+
+var publicBackupEnabled atomic.Bool
+
+func init() {
+	publicBackupEnabled.Store(true)
+}
+
+// SetPublicBackupEnabled controls whether emergency third-party public backup
+// networks (BitTorrent Mainline DHT BEP-44 and Nostr public relays) may be
+// contacted when all Meshsage seeds are unreachable. When false, zero packets
+// are sent to third-party public backup networks.
+func SetPublicBackupEnabled(enabled bool) {
+	publicBackupEnabled.Store(enabled)
+}
+
+// IsPublicBackupEnabled reports whether public backup networks are permitted.
+func IsPublicBackupEnabled() bool {
+	return publicBackupEnabled.Load()
+}
 
 // SignedSeedBundle carries a signed, versioned list of bootstrap seed multiaddrs
 // (supporting /dns4, /dns6, /ip4, /ip6 over QUIC/WebRTC Direct) so relay

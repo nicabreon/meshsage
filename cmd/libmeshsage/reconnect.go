@@ -68,6 +68,22 @@ var (
 	dynamicBootstrapSeeds  []peer.AddrInfo
 )
 
+func syncTrustedRelayGaterLocked(oldList, newList, otherTrusted []peer.AddrInfo) {
+	keep := make(map[peer.ID]struct{}, len(newList)+len(otherTrusted))
+	for _, info := range newList {
+		keep[info.ID] = struct{}{}
+		corenet.AllowTrustedRelay(info.ID)
+	}
+	for _, info := range otherTrusted {
+		keep[info.ID] = struct{}{}
+	}
+	for _, info := range oldList {
+		if _, ok := keep[info.ID]; !ok {
+			corenet.RevokeTrustedRelay(info.ID)
+		}
+	}
+}
+
 // setDynamicBootstrapSeeds stores verified seeds discovered via signed DNS TXT
 // or BitTorrent Mainline DHT (BEP-44) fallback configs.
 func setDynamicBootstrapSeeds(raw []string) []peer.AddrInfo {
@@ -79,7 +95,9 @@ func setDynamicBootstrapSeeds(raw []string) []peer.AddrInfo {
 	}
 	parsed := parsePeerAddrs(valid)
 	bootstrapRegistryMu.Lock()
+	old := dynamicBootstrapSeeds
 	dynamicBootstrapSeeds = parsed
+	syncTrustedRelayGaterLocked(old, parsed, customBootstrapSeeds)
 	bootstrapRegistryMu.Unlock()
 	return parsed
 }
@@ -89,7 +107,9 @@ func setDynamicBootstrapSeeds(raw []string) []peer.AddrInfo {
 func setCustomBootstrapSeeds(raw []string) []peer.AddrInfo {
 	parsed := parsePeerAddrs(raw)
 	bootstrapRegistryMu.Lock()
+	old := customBootstrapSeeds
 	customBootstrapSeeds = parsed
+	syncTrustedRelayGaterLocked(old, parsed, dynamicBootstrapSeeds)
 	bootstrapRegistryMu.Unlock()
 	return parsed
 }
@@ -111,25 +131,28 @@ func addLearnedBootstrapRelay(info peer.AddrInfo) {
 	learnedBootstrapRelays = grouped
 }
 
-// buildBootstrapTargets combines DefaultSeeds, user-configured custom relays,
-// dynamically learned PEX/infra relays, and cached public peers from peers.json
-// into a deduplicated, bounded target list.
+// buildBootstrapTargets combines trusted seeds (DefaultSeeds, custom relays,
+// Ed25519-signed dynamic seeds) ahead of untrusted fallbacks (PEX relays and
+// cached public peers from peers.json) so unsigned PEX entries can never crowd
+// out trusted infrastructure during an Eclipse attempt.
 func buildBootstrapTargets(defaultSeeds []string, dataDir string, localID peer.ID) []peer.AddrInfo {
-	var all []peer.AddrInfo
-	all = append(all, parsePeerAddrs(defaultSeeds)...)
+	var trustedRaw []peer.AddrInfo
+	var untrustedRaw []peer.AddrInfo
+	trustedRaw = append(trustedRaw, parsePeerAddrs(defaultSeeds)...)
 
 	bootstrapRegistryMu.Lock()
-	all = append(all, customBootstrapSeeds...)
-	all = append(all, dynamicBootstrapSeeds...)
+	trustedRaw = append(trustedRaw, customBootstrapSeeds...)
+	trustedRaw = append(trustedRaw, dynamicBootstrapSeeds...)
 	// Evict repeatedly unreachable learned PEX relays so dead entries don't
 	// waste reconnect attempts or crowd out healthy relays.
 	liveLearned := learnedBootstrapRelays[:0]
 	for _, info := range learnedBootstrapRelays {
 		if coreproto.GlobalRelayHealth.ShouldEvict(info.ID) {
+			corenet.MarkRelayEvicted(info.ID)
 			continue
 		}
 		liveLearned = append(liveLearned, info)
-		all = append(all, info)
+		untrustedRaw = append(untrustedRaw, info)
 	}
 	learnedBootstrapRelays = liveLearned
 	bootstrapRegistryMu.Unlock()
@@ -141,7 +164,7 @@ func buildBootstrapTargets(defaultSeeds []string, dataDir string, localID peer.I
 			if addedCached >= maxCachedFallbackTargets {
 				break
 			}
-			if info.ID == "" || info.ID == localID {
+			if info.ID == "" || info.ID == localID || corenet.IsRelayEvicted(info.ID) {
 				continue
 			}
 			var usable []multiaddr.Multiaddr
@@ -155,20 +178,36 @@ func buildBootstrapTargets(defaultSeeds []string, dataDir string, localID peer.I
 				}
 			}
 			if len(usable) > 0 {
-				all = append(all, peer.AddrInfo{ID: info.ID, Addrs: usable})
+				untrustedRaw = append(untrustedRaw, peer.AddrInfo{ID: info.ID, Addrs: usable})
 				addedCached++
 			}
 		}
 	}
 
-	grouped := groupPeerAddrs(all)
-	filtered := grouped[:0]
-	for _, info := range grouped {
+	trustedGrouped := groupPeerAddrs(trustedRaw)
+	trustedSet := make(map[peer.ID]struct{}, len(trustedGrouped))
+	trustedFiltered := make([]peer.AddrInfo, 0, len(trustedGrouped))
+	for _, info := range trustedGrouped {
 		if (localID == "" || info.ID != localID) && len(info.Addrs) > 0 {
-			filtered = append(filtered, info)
+			trustedSet[info.ID] = struct{}{}
+			trustedFiltered = append(trustedFiltered, info)
 		}
 	}
-	return coreproto.GlobalRelayHealth.RankAddrInfos(filtered)
+
+	untrustedGrouped := groupPeerAddrs(untrustedRaw)
+	untrustedFiltered := make([]peer.AddrInfo, 0, len(untrustedGrouped))
+	for _, info := range untrustedGrouped {
+		if _, isTrusted := trustedSet[info.ID]; isTrusted {
+			continue
+		}
+		if (localID == "" || info.ID != localID) && len(info.Addrs) > 0 {
+			untrustedFiltered = append(untrustedFiltered, info)
+		}
+	}
+
+	rankedTrusted := coreproto.GlobalRelayHealth.RankAddrInfos(trustedFiltered)
+	rankedUntrusted := coreproto.GlobalRelayHealth.RankAddrInfos(untrustedFiltered)
+	return append(rankedTrusted, rankedUntrusted...)
 }
 
 // Checking local connection state is cheap; active probes on healthy mobile

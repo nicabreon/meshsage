@@ -24,6 +24,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/crypto"
 	corecrypto "github.com/nicabreon/meshsage/pkg/crypto"
 	"github.com/nicabreon/meshsage/pkg/logger"
+	corenet "github.com/nicabreon/meshsage/pkg/network"
 )
 
 const (
@@ -436,6 +437,9 @@ func (c *NostrFallbackClient) PublishEmergency(
 	class NostrPayloadClass,
 	payload []byte,
 ) (int, error) {
+	if !corenet.IsPublicBackupEnabled() {
+		return 0, corenet.ErrPublicBackupDisabled
+	}
 	if healthyMeshsageRelays > 0 {
 		return 0, ErrNostrNotEmergency
 	}
