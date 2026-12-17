@@ -300,14 +300,16 @@ func prepareSecureEnvelopeOnce(ctx context.Context, h host.Host, priv crypto.Pri
 
 	var keyID, pubKeyB64 string
 	preKeyFound := false
-	connectedPeers := h.Network().Peers()
+	candidatePeers := orderedPreKeySources(h, targetID)
 	logger.Info().
 		Str("target", targetID.String()).
-		Int("peers", len(connectedPeers)).
+		Int("peers", len(candidatePeers)).
 		Msg("No session found. Initiating X3DH Handshake flow")
 
-	for _, relayPeer := range connectedPeers {
-		// Optimization: Check if peer supports the pre-key protocol before attempting to dial
+	for _, relayPeer := range candidatePeers {
+		// Optimization: Check if peer supports the pre-key protocol before attempting to dial.
+		// For a directly connected target, still allow a direct attempt if Identify has not
+		// populated protocols yet so relayless P2P handshakes do not stall.
 		protos, err := h.Peerstore().GetProtocols(relayPeer)
 		if err != nil {
 			continue
@@ -319,7 +321,7 @@ func prepareSecureEnvelopeOnce(ctx context.Context, h host.Host, priv crypto.Pri
 				break
 			}
 		}
-		if !supportsPreKey {
+		if !supportsPreKey && !(relayPeer == targetID && len(protos) == 0) {
 			continue
 		}
 
@@ -343,7 +345,7 @@ func prepareSecureEnvelopeOnce(ctx context.Context, h host.Host, priv crypto.Pri
 	if !preKeyFound {
 		logger.Warn().
 			Str("target", targetID.String()).
-			Int("peers_tried", len(connectedPeers)).
+			Int("peers_tried", len(candidatePeers)).
 			Msg("X3DH FAILED: no pre-key found for target on any connected peer")
 		return "", fmt.Errorf("no pre-key found")
 	}
@@ -444,6 +446,29 @@ func prepareSecureEnvelopeOnce(ctx context.Context, h host.Host, priv crypto.Pri
 		return "", err
 	}
 	return finalWireEnvelope, nil
+}
+
+// orderedPreKeySources returns connected peers with targetID placed first when
+// directly connected, so relayless direct P2P X3DH handshakes fetch directly
+// from the recipient before querying relays.
+func orderedPreKeySources(h host.Host, targetID peer.ID) []peer.ID {
+	if h == nil {
+		return nil
+	}
+	connected := h.Network().Peers()
+	ordered := make([]peer.ID, 0, len(connected))
+	targetFirst := false
+	if targetID != "" && targetID != h.ID() && len(h.Network().ConnsToPeer(targetID)) > 0 {
+		ordered = append(ordered, targetID)
+		targetFirst = true
+	}
+	for _, p := range connected {
+		if p == h.ID() || (targetFirst && p == targetID) {
+			continue
+		}
+		ordered = append(ordered, p)
+	}
+	return ordered
 }
 
 func sendSecureEnvelope(ctx context.Context, h host.Host, priv crypto.PrivKey, targetID peer.ID, env MessageEnvelope) error {

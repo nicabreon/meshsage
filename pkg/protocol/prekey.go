@@ -27,6 +27,7 @@ import (
 
 const (
 	PreKeyProtocolID        = "/p2p-core/prekey/1.0.0"
+	DefaultMinLocalPreKeys  = 10
 	MaxPreKeyBatchKeys      = 100
 	MaxPreKeyCompressedSize = 128 * 1024
 	MaxPreKeyBatchSize      = 256 * 1024
@@ -178,6 +179,13 @@ func handlePreKeyStreamWithHost(h host.Host, s network.Stream) {
 		fetchHistoryMutex.Unlock()
 
 		keyID, pubKey, sig, err := corestore.FetchOnePreKey(targetID, s.Conn().LocalPeer().String())
+		if err != nil && targetID == s.Conn().LocalPeer().String() && h != nil {
+			if priv := h.Peerstore().PrivKey(h.ID()); priv != nil {
+				if generated, genErr := EnsureLocalPreKeyStock(h.ID(), priv, DefaultMinLocalPreKeys); genErr == nil && generated > 0 {
+					keyID, pubKey, sig, err = corestore.FetchOnePreKey(targetID, s.Conn().LocalPeer().String())
+				}
+			}
+		}
 		if err != nil {
 			logger.Debug().Str("peerID", targetID).Msg("PREKEY SERVICE: No keys found in database")
 			s.Write([]byte("ERROR: No keys available\n"))
@@ -481,6 +489,56 @@ func FetchPreKey(ctx context.Context, h host.Host, relayID peer.ID, targetID str
 		return "", "", "", err
 	}
 	return data.KeyID, data.PublicKey, data.Signature, nil
+}
+
+// EnsureLocalPreKeyStock guarantees the local node has at least minCount
+// unconsumed signed one-time pre-keys persisted in SQLite so direct P2P X3DH
+// handshakes succeed without ever needing a relay connection first.
+func EnsureLocalPreKeyStock(localID peer.ID, privKey crypto.PrivKey, minCount int) (int, error) {
+	if localID == "" || privKey == nil {
+		return 0, fmt.Errorf("missing local peer ID or private key")
+	}
+	if minCount <= 0 {
+		minCount = DefaultMinLocalPreKeys
+	}
+	if minCount > MaxPreKeyBatchKeys {
+		minCount = MaxPreKeyBatchKeys
+	}
+
+	if pubKey := privKey.GetPublic(); pubKey != nil {
+		if pubBytes, err := crypto.MarshalPublicKey(pubKey); err == nil {
+			_ = corestore.SavePreKeyOwnerPublicKey(localID.String(), base64.StdEncoding.EncodeToString(pubBytes))
+		}
+	}
+
+	current := corestore.GetPreKeyCount(localID.String())
+	if current >= minCount {
+		return 0, nil
+	}
+
+	needed := minCount - current
+	generated := 0
+	for i := 0; i < needed; i++ {
+		priv, pub, err := corecrypto.GenerateEphemeralKeypair()
+		if err != nil {
+			return generated, err
+		}
+		pubB64 := base64.StdEncoding.EncodeToString(pub)
+		privB64 := base64.StdEncoding.EncodeToString(priv)
+		sig, err := corecrypto.Sign(privKey, pub)
+		if err != nil {
+			return generated, err
+		}
+		sigB64 := base64.StdEncoding.EncodeToString(sig)
+		keyID := fmt.Sprintf("%x", sha256.Sum256(pub))[:12]
+
+		if err := corestore.SavePreKey(localID.String(), keyID, pubB64, privB64, sigB64); err != nil {
+			return generated, err
+		}
+		generated++
+	}
+	logger.Info().Int("generated", generated).Int("total_local", current+generated).Msg("Initialized local X3DH pre-key stock")
+	return generated, nil
 }
 
 func AutoRefillPreKeys(ctx context.Context, h host.Host, relayID peer.ID, privKey crypto.PrivKey) error {
