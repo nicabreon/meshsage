@@ -582,6 +582,7 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 				if isInfra {
 					logger.Info().Str("peerID", remoteID.String()).Msg("IDENTIFIED INFRASTRUCTURE: Triggering Mailbox Sync Manager")
 					go coreproto.WakeMailboxSync(globalCtx, host, remoteID, priv)
+					go coreproto.DrainAllPendingOutbox(globalCtx, host)
 				} else {
 					logger.Info().Str("peerID", remoteID.String()).Msg("Peer is a standard node (not infrastructure), checking if session setup is needed")
 					go func(targetID peer.ID) {
