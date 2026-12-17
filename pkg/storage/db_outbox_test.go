@@ -18,8 +18,8 @@ func TestPendingOutboxPersistsAcrossRestartAndDeduplicates(t *testing.T) {
 	})
 
 	require.NoError(t, InitDatabase(dbPath))
-	require.NoError(t, SaveOutboxEntry("peerA", "DR:first", time.Hour))
-	require.NoError(t, SaveOutboxEntry("peerA", "DR:second", time.Hour))
+	require.NoError(t, SaveOutboxEntryWithMsgID("peerA", "msg-001", "DR:first", time.Hour))
+	require.NoError(t, SaveOutboxEntryWithMsgID("peerA", "msg-002", "DR:second", time.Hour))
 	// Duplicate envelope for same peer must not create a second row.
 	require.NoError(t, SaveOutboxEntry("peerA", "DR:first", time.Hour))
 	require.NoError(t, SaveOutboxEntry("peerB", "X3DH:hello", time.Hour))
@@ -31,7 +31,9 @@ func TestPendingOutboxPersistsAcrossRestartAndDeduplicates(t *testing.T) {
 	peerAEntries, err := LoadOutboxEntries("peerA")
 	require.NoError(t, err)
 	require.Len(t, peerAEntries, 2)
+	require.Equal(t, "msg-001", peerAEntries[0].MsgID)
 	require.Equal(t, "DR:first", peerAEntries[0].Envelope)
+	require.Equal(t, "msg-002", peerAEntries[1].MsgID)
 	require.Equal(t, "DR:second", peerAEntries[1].Envelope)
 
 	require.NoError(t, IncrementOutboxAttempts(peerAEntries[0].ID))

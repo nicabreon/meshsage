@@ -3,6 +3,7 @@ package protocol
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"path/filepath"
 	"sync/atomic"
@@ -74,19 +75,29 @@ func TestPersistentOutboxSurvivesRestartAndDrainsOnPeerReconnect(t *testing.T) {
 	bob, err := mn.GenPeer()
 	require.NoError(t, err)
 
-	// Neither Bob nor any relay is reachable -> transmitEnvelope returns error
-	// AND persists the envelope in SQLite outbox.
-	err = transmitEnvelope(context.Background(), alice, bob.ID(), "DR:queued-while-offline")
+	// Neither Bob nor any relay is reachable -> transmitEnvelope returns
+	// ErrMessageQueued AND persists the envelope + msg_id in SQLite outbox.
+	err = transmitEnvelopeWithOptions(context.Background(), alice, bob.ID(), "DR:queued-while-offline", "msg-queued-1", true)
 	require.Error(t, err)
+	require.True(t, errors.Is(err, ErrMessageQueued))
 
 	entries, err := corestore.LoadOutboxEntries(bob.ID().String())
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
+	require.Equal(t, "msg-queued-1", entries[0].MsgID)
 	require.Equal(t, "DR:queued-while-offline", entries[0].Envelope)
 
 	// Simulate app restart by closing and reopening SQLite.
 	require.NoError(t, corestore.CloseDatabase())
 	require.NoError(t, corestore.InitDatabase(dbPath))
+
+	// Track StatusCallback emitted when the outbox drains.
+	prevStatusCb := StatusCallback
+	var statusEvents []StatusEvent
+	StatusCallback = func(ev StatusEvent) {
+		statusEvents = append(statusEvents, ev)
+	}
+	t.Cleanup(func() { StatusCallback = prevStatusCb })
 
 	// Bob comes online and connects directly to Alice (still no relay).
 	var delivered atomic.Int32
@@ -112,6 +123,10 @@ func TestPersistentOutboxSurvivesRestartAndDrainsOnPeerReconnect(t *testing.T) {
 
 	DrainPendingDirectQueue(context.Background(), alice, bob.ID())
 	require.EqualValues(t, 1, delivered.Load())
+	require.Len(t, statusEvents, 1)
+	require.Equal(t, "msg-queued-1", statusEvents[0].RefID)
+	require.Equal(t, StatusSent, statusEvents[0].Status)
+	require.Equal(t, bob.ID().String(), statusEvents[0].Sender)
 
 	remaining, err := corestore.LoadOutboxEntries(bob.ID().String())
 	require.NoError(t, err)

@@ -21,6 +21,7 @@ const (
 type PendingOutboxEntry struct {
 	ID       int64
 	PeerID   string
+	MsgID    string
 	Envelope string
 	Attempts int
 }
@@ -29,6 +30,13 @@ type PendingOutboxEntry struct {
 // TTL and per-peer / global caps. Duplicate (peerID, envelope) entries are
 // deduplicated safely without losing existing order.
 func SaveOutboxEntry(peerID, envelope string, ttl time.Duration) error {
+	return SaveOutboxEntryWithMsgID(peerID, "", envelope, ttl)
+}
+
+// SaveOutboxEntryWithMsgID persists an encrypted envelope along with its
+// logical message ID so UI delivery status can transition from queued to sent
+// once outbox drain completes.
+func SaveOutboxEntryWithMsgID(peerID, msgID, envelope string, ttl time.Duration) error {
 	db := DB()
 	if db == nil {
 		return fmt.Errorf("database not initialized")
@@ -58,10 +66,12 @@ func SaveOutboxEntry(peerID, envelope string, ttl time.Duration) error {
 		return err
 	}
 
-	if _, err := tx.Exec(`INSERT INTO pending_outbox (peer_id, envelope_hash, envelope, expires_at)
-		VALUES (?, ?, ?, ?)
-		ON CONFLICT(peer_id, envelope_hash) DO UPDATE SET expires_at = excluded.expires_at`,
-		peerID, envHash, storedEnvelope, expiresAt); err != nil {
+	if _, err := tx.Exec(`INSERT INTO pending_outbox (peer_id, msg_id, envelope_hash, envelope, expires_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(peer_id, envelope_hash) DO UPDATE SET
+			expires_at = excluded.expires_at,
+			msg_id = CASE WHEN excluded.msg_id != '' THEN excluded.msg_id ELSE pending_outbox.msg_id END`,
+		peerID, msgID, envHash, storedEnvelope, expiresAt); err != nil {
 		return err
 	}
 
@@ -96,11 +106,11 @@ func LoadOutboxEntries(peerID string) ([]PendingOutboxEntry, error) {
 		args  []any
 	)
 	if peerID != "" {
-		query = `SELECT id, peer_id, envelope, attempts FROM pending_outbox
+		query = `SELECT id, peer_id, msg_id, envelope, attempts FROM pending_outbox
 			WHERE peer_id = ? AND expires_at > CURRENT_TIMESTAMP ORDER BY id ASC`
 		args = []any{peerID}
 	} else {
-		query = `SELECT id, peer_id, envelope, attempts FROM pending_outbox
+		query = `SELECT id, peer_id, msg_id, envelope, attempts FROM pending_outbox
 			WHERE expires_at > CURRENT_TIMESTAMP ORDER BY id ASC`
 	}
 
@@ -114,7 +124,7 @@ func LoadOutboxEntries(peerID string) ([]PendingOutboxEntry, error) {
 	for rows.Next() {
 		var entry PendingOutboxEntry
 		var encEnv string
-		if err := rows.Scan(&entry.ID, &entry.PeerID, &encEnv, &entry.Attempts); err != nil {
+		if err := rows.Scan(&entry.ID, &entry.PeerID, &entry.MsgID, &encEnv, &entry.Attempts); err != nil {
 			return nil, err
 		}
 		plainEnv, err := DecryptColumn(encEnv)
