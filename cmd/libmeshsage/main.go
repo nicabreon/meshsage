@@ -1236,6 +1236,14 @@ func SetMDNSEnabled(enabledVal C.int) (ret *C.char) {
 	return nil
 }
 
+//export SetPublicBackupEnabled
+func SetPublicBackupEnabled(enabledVal C.int) (ret *C.char) {
+	defer RecoverFFIPanic("SetPublicBackupEnabled", &ret)
+
+	corenet.SetPublicBackupEnabled(enabledVal != 0)
+	return nil
+}
+
 //export ExportContactCard
 func ExportContactCard(aliasStr *C.char) (ret *C.char) {
 	defer RecoverFFIPanic("ExportContactCard", &ret)

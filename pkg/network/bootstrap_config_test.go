@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	mocknet "github.com/libp2p/go-libp2p/p2p/net/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -165,4 +166,67 @@ func TestBEP44LiveLoopbackFetchAndComplianceGuardrails(t *testing.T) {
 	// Salt > 64 bytes rejected.
 	_, err = ComputeBEP44Target(pub, make([]byte, MaxBEP44SaltBytes+1))
 	require.ErrorIs(t, err, ErrBEP44SaltTooLong)
+}
+
+func TestPublicBackupDisabledBlocksBEP44AndResolver(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+
+	prev := IsPublicBackupEnabled()
+	SetPublicBackupEnabled(false)
+	t.Cleanup(func() { SetPublicBackupEnabled(prev) })
+
+	_, _, err = FetchBEP44Mutable(context.Background(), []string{"127.0.0.1:1"}, pub, []byte(DefaultBEP44Salt))
+	require.ErrorIs(t, err, ErrPublicBackupDisabled)
+
+	var called atomic.Int32
+	resolver := NewBootstrapFallbackResolver(pub, "seeds.example", t.TempDir())
+	resolver.dnsLookup = func(context.Context, string) ([]string, error) {
+		called.Add(1)
+		return nil, nil
+	}
+	resolver.bep44Get = func(context.Context, []string, ed25519.PublicKey, []byte) ([]byte, int64, error) {
+		called.Add(1)
+		return nil, 0, nil
+	}
+	_, err = resolver.ResolveIfNeeded(context.Background(), 0)
+	require.ErrorIs(t, err, ErrPublicBackupDisabled)
+	require.Zero(t, called.Load(), "zero remote packets allowed when public backup is disabled")
+}
+
+func TestGaterTrustedRelayAllowRevokeAndEviction(t *testing.T) {
+	prevClientOnly := IsClientOnly()
+	SetIsClientOnly(true)
+	t.Cleanup(func() {
+		SetIsClientOnly(prevClientOnly)
+		ClearEvictedRelays()
+	})
+
+	mn := mocknet.New()
+	t.Cleanup(func() { _ = mn.Close() })
+	h, err := mn.GenPeer()
+	require.NoError(t, err)
+	trustedPeer, err := mn.GenPeer()
+	require.NoError(t, err)
+	evictedPeer, err := mn.GenPeer()
+	require.NoError(t, err)
+
+	gater := NewRestrictedConnectionGater(nil)
+	gater.h = h
+	gater.connectedRelaysCount = 1 // disable 0-relay open fallback so gater enforces rules
+
+	require.False(t, gater.isAllowed(trustedPeer.ID()))
+	AllowTrustedRelay(trustedPeer.ID())
+	require.True(t, gater.isAllowed(trustedPeer.ID()), "trusted dynamic/custom relay must be allowed by gater")
+
+	RevokeTrustedRelay(trustedPeer.ID())
+	require.False(t, gater.isAllowed(trustedPeer.ID()), "revoked relay must no longer be whitelisted")
+
+	MarkRelayEvicted(evictedPeer.ID())
+	require.True(t, IsRelayEvicted(evictedPeer.ID()))
+	require.False(t, gater.isAllowed(evictedPeer.ID()), "evicted PEX relay must be blocked by gater")
+
+	AllowTrustedRelay(evictedPeer.ID())
+	require.False(t, IsRelayEvicted(evictedPeer.ID()), "explicitly trusting a relay clears eviction mark")
+	require.True(t, gater.isAllowed(evictedPeer.ID()))
 }

@@ -20,7 +20,11 @@ import (
 // This resolves the import cycle between storage and network packages.
 var HasActiveSessionFn func(peerID string) bool
 
-var explicitAllowedPeers sync.Map // map[peer.ID]struct{}
+var (
+	explicitAllowedPeers sync.Map // map[peer.ID]struct{}
+	trustedRelays        sync.Map // map[peer.ID]struct{} (custom + Ed25519-signed dynamic relays)
+	evictedRelays        sync.Map // map[peer.ID]struct{} (repeatedly failing / evicted PEX relays)
+)
 
 // AllowPeerExplicitly registers a peer ID to be temporarily allowed by the connection gater.
 func AllowPeerExplicitly(p peer.ID) {
@@ -30,6 +34,50 @@ func AllowPeerExplicitly(p peer.ID) {
 // RemoveExplicitPeer removes a peer ID from the explicitly allowed list.
 func RemoveExplicitPeer(p peer.ID) {
 	explicitAllowedPeers.Delete(p)
+}
+
+// AllowTrustedRelay whitelists a validated custom or signed dynamic relay peer
+// and clears any prior eviction mark.
+func AllowTrustedRelay(p peer.ID) {
+	if p == "" {
+		return
+	}
+	evictedRelays.Delete(p)
+	trustedRelays.Store(p, struct{}{})
+}
+
+// RevokeTrustedRelay removes a peer from the dynamic trusted relay whitelist.
+func RevokeTrustedRelay(p peer.ID) {
+	if p == "" {
+		return
+	}
+	trustedRelays.Delete(p)
+	explicitAllowedPeers.Delete(p)
+}
+
+// MarkRelayEvicted revokes a repeatedly failing PEX relay and marks it evicted
+// so the connection gater does not waste outgoing dials on it.
+func MarkRelayEvicted(p peer.ID) {
+	if p == "" {
+		return
+	}
+	trustedRelays.Delete(p)
+	explicitAllowedPeers.Delete(p)
+	evictedRelays.Store(p, struct{}{})
+}
+
+// IsRelayEvicted reports whether a relay peer was evicted from the dynamic pool.
+func IsRelayEvicted(p peer.ID) bool {
+	_, ok := evictedRelays.Load(p)
+	return ok
+}
+
+// ClearEvictedRelays clears evicted relay records (primarily for tests/reset).
+func ClearEvictedRelays() {
+	evictedRelays.Range(func(key, _ any) bool {
+		evictedRelays.Delete(key)
+		return true
+	})
 }
 
 type RestrictedConnectionGater struct {
@@ -99,14 +147,22 @@ func (g *RestrictedConnectionGater) isAllowed(p peer.ID) bool {
 		return true
 	}
 
-	// 1. Izinkan jika peer adalah static seed
+	// 1. Izinkan jika peer adalah static seed atau trusted dynamic/custom relay
 	if _, ok := g.staticSeeds[p]; ok {
+		return true
+	}
+	if _, ok := trustedRelays.Load(p); ok {
 		return true
 	}
 
 	// 2. Izinkan jika peer memiliki sesi chat aktif di SQLite
 	if g.hasActiveSession(p) {
 		return true
+	}
+
+	// 2.5. Tolak relay PEX yang sudah di-evict akibat gagal berulang
+	if _, evicted := evictedRelays.Load(p); evicted {
+		return false
 	}
 
 	// 3. Izinkan jika peer adalah Dedicated Relay terdaftar

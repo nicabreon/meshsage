@@ -14,6 +14,7 @@ import (
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 	"github.com/gorilla/websocket"
 	corecrypto "github.com/nicabreon/meshsage/pkg/crypto"
+	corenet "github.com/nicabreon/meshsage/pkg/network"
 	"github.com/stretchr/testify/require"
 )
 
@@ -165,4 +166,45 @@ func TestNostrFallbackClientComplianceAndLiveLoopbackRelay(t *testing.T) {
 	}
 	_, err = client.PublishEmergency(context.Background(), 0, recipPubHex, NostrPayloadSignaling, []byte(`{"sdp":"overflow"}`))
 	require.ErrorIs(t, err, ErrNostrRateLimited)
+}
+
+func TestNostrFallbackBlockedWhenPublicBackupDisabled(t *testing.T) {
+	prev := corenet.IsPublicBackupEnabled()
+	corenet.SetPublicBackupEnabled(false)
+	t.Cleanup(func() { corenet.SetPublicBackupEnabled(prev) })
+
+	var touched atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		touched.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	recipPriv, err := secp256k1.GeneratePrivateKey()
+	require.NoError(t, err)
+	recipPubHex := hex.EncodeToString(recipPriv.PubKey().SerializeCompressed()[1:])
+
+	client := NewNostrFallbackClient([]string{"ws" + strings.TrimPrefix(srv.URL, "http")})
+	n, err := client.PublishEmergency(context.Background(), 0, recipPubHex, NostrPayloadText, []byte("DR:secret"))
+	require.Zero(t, n)
+	require.ErrorIs(t, err, corenet.ErrPublicBackupDisabled)
+	require.Zero(t, touched.Load(), "zero HTTP/WS traffic allowed when public backup is disabled")
+}
+
+func TestNostrGiftWrapUsesUniqueEphemeralKeyAndJitteredTimestamp(t *testing.T) {
+	recipPriv, err := secp256k1.GeneratePrivateKey()
+	require.NoError(t, err)
+	recipPubHex := hex.EncodeToString(recipPriv.PubKey().SerializeCompressed()[1:])
+
+	now := time.Now().UTC()
+	ev1, err := WrapNostrGiftWrap(recipPubHex, NostrPayloadText, []byte("msg-1"), 0, now)
+	require.NoError(t, err)
+	ev2, err := WrapNostrGiftWrap(recipPubHex, NostrPayloadText, []byte("msg-2"), 0, now)
+	require.NoError(t, err)
+
+	require.NotEqual(t, ev1.PubKey, ev2.PubKey, "every NIP-59 gift wrap must use a fresh ephemeral sender pubkey")
+	require.LessOrEqual(t, ev1.CreatedAt, now.Unix())
+	require.GreaterOrEqual(t, ev1.CreatedAt, now.Add(-48*time.Hour).Unix()-1)
+	require.LessOrEqual(t, ev2.CreatedAt, now.Unix())
+	require.GreaterOrEqual(t, ev2.CreatedAt, now.Add(-48*time.Hour).Unix()-1)
 }
