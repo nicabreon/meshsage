@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -302,4 +304,63 @@ func TestQuicPortFromAddrsExtractsActiveQuicPort(t *testing.T) {
 
 	require.Equal(t, 49876, quicPortFromAddrs([]multiaddr.Multiaddr{webrtcAddr, tcpAddr, quicAddr}))
 	require.Equal(t, 0, quicPortFromAddrs([]multiaddr.Multiaddr{webrtcAddr, tcpAddr}))
+}
+
+func TestBuildBootstrapTargetsCombinesSeedsCustomLearnedAndCachedPeers(t *testing.T) {
+	bootstrapRegistryMu.Lock()
+	prevCustom := customBootstrapSeeds
+	prevLearned := learnedBootstrapRelays
+	customBootstrapSeeds = nil
+	learnedBootstrapRelays = nil
+	bootstrapRegistryMu.Unlock()
+	t.Cleanup(func() {
+		bootstrapRegistryMu.Lock()
+		customBootstrapSeeds = prevCustom
+		learnedBootstrapRelays = prevLearned
+		bootstrapRegistryMu.Unlock()
+	})
+
+	mn := mocknet.New()
+	t.Cleanup(func() { require.NoError(t, mn.Close()) })
+	selfPeer, err := mn.GenPeer()
+	require.NoError(t, err)
+	customPeer, err := mn.GenPeer()
+	require.NoError(t, err)
+	learnedPeer, err := mn.GenPeer()
+	require.NoError(t, err)
+	cachedPublicPeer, err := mn.GenPeer()
+	require.NoError(t, err)
+	cachedPrivatePeer, err := mn.GenPeer()
+	require.NoError(t, err)
+
+	customRaw := "/ip4/203.0.113.10/udp/4004/quic-v1/p2p/" + customPeer.ID().String()
+	setCustomBootstrapSeeds([]string{customRaw})
+
+	learnedAddr, err := multiaddr.NewMultiaddr("/ip4/198.51.100.20/udp/4004/quic-v1")
+	require.NoError(t, err)
+	addLearnedBootstrapRelay(peer.AddrInfo{ID: learnedPeer.ID(), Addrs: []multiaddr.Multiaddr{learnedAddr}})
+
+	dir := t.TempDir()
+	peersJSON := map[string][]string{
+		cachedPublicPeer.ID().String():  {"/ip4/192.0.2.30/udp/4004/quic-v1"},
+		cachedPrivatePeer.ID().String(): {"/ip4/192.168.1.99/udp/4004/quic-v1"},
+		selfPeer.ID().String():          {"/ip4/192.0.2.99/udp/4004/quic-v1"},
+	}
+	encoded, err := json.Marshal(peersJSON)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "peers.json"), encoded, 0644))
+
+	targets := buildBootstrapTargets(DefaultSeeds, dir, selfPeer.ID())
+	ids := make(map[peer.ID]bool, len(targets))
+	for _, info := range targets {
+		ids[info.ID] = true
+	}
+
+	defaultID := parsePeerAddrs(DefaultSeeds)[0].ID
+	require.True(t, ids[defaultID], "default seed must be included")
+	require.True(t, ids[customPeer.ID()], "custom relay must be included")
+	require.True(t, ids[learnedPeer.ID()], "learned PEX relay must be included")
+	require.True(t, ids[cachedPublicPeer.ID()], "cached public peer from peers.json must be included as fallback")
+	require.False(t, ids[cachedPrivatePeer.ID()], "private LAN-only cached peer must not pollute WAN fallback")
+	require.False(t, ids[selfPeer.ID()], "self peer ID must be excluded")
 }

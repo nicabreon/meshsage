@@ -3,16 +3,107 @@ package main
 import (
 	"context"
 	"math/rand/v2"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
+	corenet "github.com/nicabreon/meshsage/pkg/network"
 )
 
 var resumeRetryDelays = []time.Duration{0, time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}
 
-const clientSeedProbeInterval = 5 * time.Minute
+const (
+	clientSeedProbeInterval  = 5 * time.Minute
+	maxLearnedRelays         = 32
+	maxCachedFallbackTargets = 12
+)
+
+var (
+	bootstrapRegistryMu    sync.RWMutex
+	customBootstrapSeeds   []peer.AddrInfo
+	learnedBootstrapRelays []peer.AddrInfo
+)
+
+// setCustomBootstrapSeeds updates user/community relay addresses used alongside
+// DefaultSeeds during initial recovery and ResumeNetwork.
+func setCustomBootstrapSeeds(raw []string) []peer.AddrInfo {
+	parsed := parsePeerAddrs(raw)
+	bootstrapRegistryMu.Lock()
+	customBootstrapSeeds = parsed
+	bootstrapRegistryMu.Unlock()
+	return parsed
+}
+
+// addLearnedBootstrapRelay records a healthy infrastructure/relay peer learned
+// via PEX or an active infra connection so future reconnects do not depend on a
+// single hardcoded seed.
+func addLearnedBootstrapRelay(info peer.AddrInfo) {
+	if info.ID == "" || len(info.Addrs) == 0 {
+		return
+	}
+	bootstrapRegistryMu.Lock()
+	defer bootstrapRegistryMu.Unlock()
+	combined := append([]peer.AddrInfo{info}, learnedBootstrapRelays...)
+	grouped := groupPeerAddrs(combined)
+	if len(grouped) > maxLearnedRelays {
+		grouped = grouped[:maxLearnedRelays]
+	}
+	learnedBootstrapRelays = grouped
+}
+
+// buildBootstrapTargets combines DefaultSeeds, user-configured custom relays,
+// dynamically learned PEX/infra relays, and cached public peers from peers.json
+// into a deduplicated, bounded target list.
+func buildBootstrapTargets(defaultSeeds []string, dataDir string, localID peer.ID) []peer.AddrInfo {
+	var all []peer.AddrInfo
+	all = append(all, parsePeerAddrs(defaultSeeds)...)
+
+	bootstrapRegistryMu.RLock()
+	all = append(all, customBootstrapSeeds...)
+	all = append(all, learnedBootstrapRelays...)
+	bootstrapRegistryMu.RUnlock()
+
+	if dataDir != "" {
+		cached := corenet.LoadPeerInfos(dataDir)
+		addedCached := 0
+		for _, info := range cached {
+			if addedCached >= maxCachedFallbackTargets {
+				break
+			}
+			if info.ID == "" || info.ID == localID {
+				continue
+			}
+			var usable []multiaddr.Multiaddr
+			for _, addr := range info.Addrs {
+				s := addr.String()
+				if strings.Contains(s, "/tcp/") || strings.Contains(s, "/p2p-circuit") {
+					continue
+				}
+				if corenet.HasPublicAddr([]multiaddr.Multiaddr{addr}) {
+					usable = append(usable, addr)
+				}
+			}
+			if len(usable) > 0 {
+				all = append(all, peer.AddrInfo{ID: info.ID, Addrs: usable})
+				addedCached++
+			}
+		}
+	}
+
+	grouped := groupPeerAddrs(all)
+	if localID == "" {
+		return grouped
+	}
+	filtered := grouped[:0]
+	for _, info := range grouped {
+		if info.ID != localID && len(info.Addrs) > 0 {
+			filtered = append(filtered, info)
+		}
+	}
+	return filtered
+}
 
 // Checking local connection state is cheap; active probes on healthy mobile
 // connections are needed much less often. Explicit resume always probes.

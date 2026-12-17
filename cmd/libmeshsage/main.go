@@ -439,6 +439,7 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 	if _, errPreKey := coreproto.EnsureLocalPreKeyStock(host.ID(), priv, coreproto.DefaultMinLocalPreKeys); errPreKey != nil {
 		logger.Warn().Err(errPreKey).Msg("Failed to initialize local X3DH pre-key stock on startup")
 	}
+	coreproto.SetupPEXService(host)
 	coreproto.SetupAliasService(host)
 	coreproto.SetupProfileService(host)
 	coreproto.SetupTimeService(host, !isClientOnly)
@@ -583,6 +584,28 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 					logger.Info().Str("peerID", remoteID.String()).Msg("IDENTIFIED INFRASTRUCTURE: Triggering Mailbox Sync Manager")
 					go coreproto.WakeMailboxSync(globalCtx, host, remoteID, priv)
 					go coreproto.DrainAllPendingOutbox(globalCtx, host)
+
+					if pinfo := host.Peerstore().PeerInfo(remoteID); len(pinfo.Addrs) > 0 {
+						addLearnedBootstrapRelay(pinfo)
+					}
+					go func(infraPeer peer.ID, dataDir string, rSrc chan peer.AddrInfo) {
+						relays, errPEX := coreproto.FetchPEXRelays(globalCtx, host, infraPeer)
+						if errPEX != nil || len(relays) == 0 {
+							return
+						}
+						for _, relayInfo := range relays {
+							addLearnedBootstrapRelay(relayInfo)
+							if rSrc != nil {
+								select {
+								case rSrc <- relayInfo:
+								default:
+								}
+							}
+						}
+						if dataDir != "" {
+							corenet.SavePeers(host, dataDir)
+						}
+					}(remoteID, filepath.Dir(dbPath), relaySource)
 				} else {
 					logger.Info().Str("peerID", remoteID.String()).Msg("Peer is a standard node (not infrastructure), checking if session setup is needed")
 					go func(targetID peer.ID) {
@@ -631,12 +654,12 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 
 	// Start periodic reconnection checks. ResumeNetwork and this loop share a
 	// single-flight coordinator so overlapping lifecycle wakeups never fight.
+	dataDir := filepath.Dir(dbPath)
 	go func() {
 		defer logger.RecoverLoop("seedRecoveryLoop")
-		// Group seeds by Peer ID once
-		seedsInfo := parsePeerAddrs(DefaultSeeds)
 
 		for {
+			seedsInfo := buildBootstrapTargets(DefaultSeeds, dataDir, host.ID())
 			allConnected := len(seedsInfo) > 0
 			for _, seed := range seedsInfo {
 				if !peerHasConnections(host.Network(), seed.ID) {
@@ -645,8 +668,9 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 				}
 			}
 			if periodicSeedRecoveryDue(isClientOnly, allConnected, resumeCoordinator.LastStarted(), time.Now()) {
+				targets := seedsInfo
 				resumeCoordinator.Start(globalCtx, func(ctx context.Context) {
-					reconnectDefaultSeeds(ctx, host, seedsInfo, defaultResumeRetryDelays())
+					reconnectDefaultSeeds(ctx, host, targets, defaultResumeRetryDelays())
 				})
 			}
 
@@ -666,7 +690,7 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 		corenet.StartNetworkMonitor(globalCtx, host)
 	}()
 
-	publishNodeRuntime(nodeRuntime{host: host, priv: priv, ctx: globalCtx, cancel: globalCancel, resumeCoordinator: resumeCoordinator, clientOnly: isClientOnly})
+	publishNodeRuntime(nodeRuntime{host: host, priv: priv, ctx: globalCtx, cancel: globalCancel, resumeCoordinator: resumeCoordinator, clientOnly: isClientOnly, dataDir: dataDir, relaySource: relaySource})
 	started = true
 	logger.Info().Msg("Meshsage P2P Embedded Node successfully booted!")
 
@@ -1057,6 +1081,7 @@ func StopNode() {
 
 func stopNodeRuntime() {
 	old := detachNodeRuntime()
+	corenet.StopMDNS()
 	if old.cancel != nil {
 		old.cancel()
 	}
@@ -1136,7 +1161,7 @@ func ResumeNetwork() {
 		return
 	}
 	logger.Info().Msg("Resuming network connections...")
-	seeds := parsePeerAddrs(DefaultSeeds)
+	seeds := buildBootstrapTargets(DefaultSeeds, runtime.dataDir, globalHost.ID())
 	if runtime.resumeCoordinator == nil {
 		logger.Warn().Msg("ResumeNetwork called without a reconnect coordinator")
 		return
@@ -1146,6 +1171,58 @@ func ResumeNetwork() {
 	}) {
 		logger.Debug().Msg("Resume reconnect already in progress; coalescing duplicate request")
 	}
+}
+
+//export SetCustomRelays
+func SetCustomRelays(relaysCSV *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("SetCustomRelays", &ret)
+
+	rawInput := ""
+	if relaysCSV != nil {
+		rawInput = C.GoString(relaysCSV)
+	}
+	var rawList []string
+	for _, part := range strings.FieldsFunc(rawInput, func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r'
+	}) {
+		trimmed := strings.TrimSpace(part)
+		if trimmed != "" {
+			rawList = append(rawList, trimmed)
+		}
+	}
+
+	parsed := setCustomBootstrapSeeds(rawList)
+	runtime := nodeRuntimeSnapshot()
+	if runtime.host != nil {
+		for _, info := range parsed {
+			corenet.AllowPeerExplicitly(info.ID)
+			runtime.host.Peerstore().AddAddrs(info.ID, info.Addrs, 1*time.Hour)
+			if runtime.relaySource != nil {
+				select {
+				case runtime.relaySource <- info:
+				default:
+				}
+			}
+		}
+		if len(parsed) > 0 && runtime.resumeCoordinator != nil && runtime.ctx != nil {
+			targets := buildBootstrapTargets(DefaultSeeds, runtime.dataDir, runtime.host.ID())
+			runtime.resumeCoordinator.Start(runtime.ctx, func(ctx context.Context) {
+				reconnectDefaultSeeds(ctx, runtime.host, targets, defaultResumeRetryDelays())
+			})
+		}
+	}
+	return nil
+}
+
+//export SetMDNSEnabled
+func SetMDNSEnabled(enabledVal C.int) (ret *C.char) {
+	defer RecoverFFIPanic("SetMDNSEnabled", &ret)
+
+	runtime := nodeRuntimeSnapshot()
+	if err := corenet.SetMDNSEnabled(runtime.host, enabledVal != 0); err != nil {
+		return C.CString("Failed to update mDNS discovery: " + err.Error())
+	}
+	return nil
 }
 
 //export InitializeDartApi
