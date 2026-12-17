@@ -10,7 +10,10 @@ const (
 	discoveryPollInterval   = 2 * time.Minute
 	discoveryAttemptTimeout = 30 * time.Second
 	maxDiscoveryBackoff     = 15 * time.Minute
-	minimumInfraPeers       = 3
+	// A forced client-only node only needs one connected infrastructure peer to
+	// perform targeted DHT lookups and mailbox sync; broad rendezvous remains a
+	// fallback whenever no infrastructure peer is connected.
+	minimumInfraPeers = 1
 )
 
 // runBroadRendezvousIfNeeded suppresses only global broad discovery for forced
