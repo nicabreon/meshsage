@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/multiformats/go-multiaddr"
 	coreproto "github.com/nicabreon/meshsage/pkg/protocol"
 )
 
@@ -131,6 +134,39 @@ func connectedPeerIDs(h host.Host) []string {
 	return ids
 }
 
+func quicPortFromAddrs(addrs []multiaddr.Multiaddr) int {
+	for _, addr := range addrs {
+		if addr == nil {
+			continue
+		}
+		s := addr.String()
+		if !strings.Contains(s, "/quic-v1") {
+			continue
+		}
+		portStr, err := addr.ValueForProtocol(multiaddr.P_UDP)
+		if err != nil {
+			continue
+		}
+		if port, err := strconv.Atoi(portStr); err == nil && port > 0 && port <= 65535 {
+			return port
+		}
+	}
+	return 0
+}
+
+func localQuicPort(h host.Host) int {
+	if h == nil {
+		return 0
+	}
+	if port := quicPortFromAddrs(h.Addrs()); port > 0 {
+		return port
+	}
+	if h.Network() != nil {
+		return quicPortFromAddrs(h.Network().ListenAddresses())
+	}
+	return 0
+}
+
 func networkStatsWithRuntime(statsJSON string, runtime nodeRuntime) string {
 	var payload map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(statsJSON), &payload); err != nil || payload == nil {
@@ -140,12 +176,18 @@ func networkStatsWithRuntime(statsJSON string, runtime nodeRuntime) string {
 	isRunning := runtime.host != nil && (runtime.ctx == nil || runtime.ctx.Err() == nil)
 	running, _ := json.Marshal(isRunning)
 	managed, _ := json.Marshal(isRunning && runtime.clientOnly && coreproto.NativeMailboxPollingSupported())
+	quicPort := 0
+	if isRunning {
+		quicPort = localQuicPort(runtime.host)
+	}
+	quicPortJSON, _ := json.Marshal(quicPort)
 	payload["connected_peer_ids"] = peerIDs
 	payload["node_running"] = running
 	payload["mailbox_polling_managed"] = managed
+	payload["local_quic_port"] = quicPortJSON
 	encoded, err := json.Marshal(payload)
 	if err != nil {
-		return `{"connected_peer_ids":[],"node_running":false}`
+		return `{"connected_peer_ids":[],"node_running":false,"local_quic_port":0}`
 	}
 	return string(encoded)
 }

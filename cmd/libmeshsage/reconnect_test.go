@@ -291,3 +291,15 @@ func TestDefaultSeedsUseSupportedTransportsOnly(t *testing.T) {
 		require.True(t, strings.Contains(seed, "/quic-v1/") || strings.Contains(seed, "/webrtc-direct/"), "seed must use a supported transport: %s", seed)
 	}
 }
+
+func TestQuicPortFromAddrsExtractsActiveQuicPort(t *testing.T) {
+	webrtcAddr, err := multiaddr.NewMultiaddr("/ip4/192.168.49.1/udp/51111/webrtc-direct")
+	require.NoError(t, err)
+	quicAddr, err := multiaddr.NewMultiaddr("/ip4/192.168.49.1/udp/49876/quic-v1")
+	require.NoError(t, err)
+	tcpAddr, err := multiaddr.NewMultiaddr("/ip4/192.168.49.1/tcp/4001")
+	require.NoError(t, err)
+
+	require.Equal(t, 49876, quicPortFromAddrs([]multiaddr.Multiaddr{webrtcAddr, tcpAddr, quicAddr}))
+	require.Equal(t, 0, quicPortFromAddrs([]multiaddr.Multiaddr{webrtcAddr, tcpAddr}))
+}
