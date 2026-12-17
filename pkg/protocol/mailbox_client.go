@@ -268,6 +268,9 @@ func StoreOfflineMessage(ctx context.Context, h host.Host, targetID peer.ID, sen
 		maxRemoteTargets = 2
 	}
 
+	// Prioritize healthy, low-latency infrastructure relays first.
+	infraPeers = GlobalRelayHealth.RankPeers(infraPeers)
+
 	targetPeers := make(map[peer.ID]bool)
 	for _, p := range infraPeers {
 		if len(targetPeers) >= maxRemoteTargets {

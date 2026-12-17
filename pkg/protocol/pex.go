@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/host"
@@ -21,11 +22,38 @@ const (
 	// PEXProtocolID exchanges healthy infrastructure/relay peer addresses so
 	// clients learn additional relays dynamically without relying on a single
 	// hardcoded seed.
-	PEXProtocolID   = "/meshsage/pex/1.0.0"
-	maxPEXPeers     = 16
-	maxPEXAddrsPeer = 6
-	maxPEXPayload   = 16 * 1024
+	PEXProtocolID     = "/meshsage/pex/1.0.0"
+	maxPEXPeers       = 16
+	maxPEXAddrsPeer   = 6
+	maxPEXPayload     = 16 * 1024
+	pexMinPeerSpacing = 30 * time.Second
+	maxPEXRateEntries = 2048
 )
+
+var (
+	pexRateMu      sync.Mutex
+	pexLastRequest = make(map[peer.ID]time.Time)
+	pexNowFn       = time.Now
+)
+
+func allowPEXRequest(requester peer.ID) bool {
+	pexRateMu.Lock()
+	defer pexRateMu.Unlock()
+	now := pexNowFn()
+	if len(pexLastRequest) > maxPEXRateEntries {
+		cutoff := now.Add(-5 * time.Minute)
+		for p, ts := range pexLastRequest {
+			if ts.Before(cutoff) {
+				delete(pexLastRequest, p)
+			}
+		}
+	}
+	if last, ok := pexLastRequest[requester]; ok && now.Sub(last) < pexMinPeerSpacing {
+		return false
+	}
+	pexLastRequest[requester] = now
+	return true
+}
 
 // PEXPeer describes a relay/infrastructure peer shared over PEX.
 type PEXPeer struct {
@@ -49,6 +77,10 @@ func SetupPEXService(h host.Host) {
 		_ = s.SetDeadline(time.Now().Add(3 * time.Second))
 
 		requester := s.Conn().RemotePeer()
+		if !allowPEXRequest(requester) {
+			logger.Debug().Str("peerID", requester.String()).Msg("PEX: Rate-limited repeated request")
+			return
+		}
 		relays := collectConnectedPEXRelays(h, requester)
 		respBytes, err := json.Marshal(PEXResponse{
 			Version: "1.0.0",
@@ -65,12 +97,16 @@ func collectConnectedPEXRelays(h host.Host, exclude peer.ID) []PEXPeer {
 	if h == nil {
 		return nil
 	}
+	ranked := GlobalRelayHealth.RankPeers(h.Network().Peers())
 	var out []PEXPeer
-	for _, p := range h.Network().Peers() {
+	for _, p := range ranked {
 		if len(out) >= maxPEXPeers {
 			break
 		}
 		if p == h.ID() || p == exclude {
+			continue
+		}
+		if GlobalRelayHealth.IsCoolingDown(p) {
 			continue
 		}
 		if !isPeerInfrastructure(h, p) {

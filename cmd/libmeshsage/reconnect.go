@@ -10,6 +10,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
 	corenet "github.com/nicabreon/meshsage/pkg/network"
+	coreproto "github.com/nicabreon/meshsage/pkg/protocol"
 )
 
 var resumeRetryDelays = []time.Duration{0, time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}
@@ -77,11 +78,21 @@ func buildBootstrapTargets(defaultSeeds []string, dataDir string, localID peer.I
 	var all []peer.AddrInfo
 	all = append(all, parsePeerAddrs(defaultSeeds)...)
 
-	bootstrapRegistryMu.RLock()
+	bootstrapRegistryMu.Lock()
 	all = append(all, customBootstrapSeeds...)
 	all = append(all, dynamicBootstrapSeeds...)
-	all = append(all, learnedBootstrapRelays...)
-	bootstrapRegistryMu.RUnlock()
+	// Evict repeatedly unreachable learned PEX relays so dead entries don't
+	// waste reconnect attempts or crowd out healthy relays.
+	liveLearned := learnedBootstrapRelays[:0]
+	for _, info := range learnedBootstrapRelays {
+		if coreproto.GlobalRelayHealth.ShouldEvict(info.ID) {
+			continue
+		}
+		liveLearned = append(liveLearned, info)
+		all = append(all, info)
+	}
+	learnedBootstrapRelays = liveLearned
+	bootstrapRegistryMu.Unlock()
 
 	if dataDir != "" {
 		cached := corenet.LoadPeerInfos(dataDir)
@@ -111,16 +122,13 @@ func buildBootstrapTargets(defaultSeeds []string, dataDir string, localID peer.I
 	}
 
 	grouped := groupPeerAddrs(all)
-	if localID == "" {
-		return grouped
-	}
 	filtered := grouped[:0]
 	for _, info := range grouped {
-		if info.ID != localID && len(info.Addrs) > 0 {
+		if (localID == "" || info.ID != localID) && len(info.Addrs) > 0 {
 			filtered = append(filtered, info)
 		}
 	}
-	return filtered
+	return coreproto.GlobalRelayHealth.RankAddrInfos(filtered)
 }
 
 // Checking local connection state is cheap; active probes on healthy mobile
