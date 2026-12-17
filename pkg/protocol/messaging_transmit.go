@@ -461,6 +461,20 @@ func prepareSecureEnvelopeOnce(ctx context.Context, h host.Host, priv crypto.Pri
 			Str("relay", relayPeer.String()).
 			Msg("X3DH: FetchPreKey failed from this peer (not a relay, or no key available)")
 	}
+	if !preKeyFound && corestore.DB() != nil {
+		// Seedless offline fallback: check if we already cached a verified
+		// Pre-Key for targetID from an imported signed Contact Card (QR/link).
+		if cachedID, cachedPub, cachedSig, errCached := corestore.FetchOnePreKey(targetID.String(), h.ID().String()); errCached == nil && cachedPub != "" {
+			if ownerPub, errOwner := cachedPreKeyOwnerPubKey(targetID); errOwner == nil {
+				if verifyPreKey(ownerPub, OneTimeKey{KeyID: cachedID, PublicKey: cachedPub, Signature: cachedSig}) == nil {
+					keyID = cachedID
+					pubKeyB64 = cachedPub
+					preKeyFound = true
+					logger.Info().Str("target", targetID.String()).Msg("X3DH SUCCESS: Using locally cached verified Pre-Key (from Contact Card)")
+				}
+			}
+		}
+	}
 	if !preKeyFound {
 		logger.Warn().
 			Str("target", targetID.String()).

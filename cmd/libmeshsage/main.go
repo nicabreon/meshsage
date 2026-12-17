@@ -1230,6 +1230,53 @@ func SetMDNSEnabled(enabledVal C.int) (ret *C.char) {
 	return nil
 }
 
+//export ExportContactCard
+func ExportContactCard(aliasStr *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("ExportContactCard", &ret)
+
+	runtime := nodeRuntimeSnapshot()
+	if runtime.priv == nil {
+		return C.CString("Error: Go node not started yet")
+	}
+	alias := ""
+	if aliasStr != nil {
+		alias = C.GoString(aliasStr)
+	}
+	uri, err := coreproto.ExportContactCard(runtime.host, runtime.priv, alias)
+	if err != nil {
+		return C.CString("Error: " + err.Error())
+	}
+	return C.CString("ok:" + uri)
+}
+
+//export ImportContactCard
+func ImportContactCard(uriStr *C.char) (ret *C.char) {
+	defer RecoverFFIPanic("ImportContactCard", &ret)
+
+	runtime := nodeRuntimeSnapshot()
+	if uriStr == nil {
+		return C.CString("Error: empty contact card URI")
+	}
+	card, err := coreproto.ImportContactCard(runtime.host, C.GoString(uriStr))
+	if err != nil {
+		return C.CString("Error: " + err.Error())
+	}
+	if pid, err := peer.Decode(card.PeerID); err == nil {
+		corenet.AllowPeerExplicitly(pid)
+	}
+	encoded, err := json.Marshal(map[string]any{
+		"peer_id":    card.PeerID,
+		"alias":      card.Alias,
+		"addrs":      card.Addrs,
+		"nostr_pub":  card.NostrPub,
+		"has_prekey": card.PreKey != nil,
+	})
+	if err != nil {
+		return C.CString("Error: " + err.Error())
+	}
+	return C.CString(string(encoded))
+}
+
 //export InitializeDartApi
 func InitializeDartApi(data unsafe.Pointer) (ret C.int) {
 	defer RecoverFFIPanic("InitializeDartApi", &ret)
