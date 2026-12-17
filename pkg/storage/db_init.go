@@ -301,7 +301,20 @@ func InitDatabase(dbPath string) error {
 		validator_signature TEXT NOT NULL,
 		transactions_hash TEXT NOT NULL DEFAULT '',
 		transactions_json TEXT NOT NULL
-	);`
+	);
+
+	-- 15. Persistent client outbox for store-and-forward when peer/relays are unreachable
+	CREATE TABLE IF NOT EXISTS pending_outbox (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		peer_id TEXT NOT NULL,
+		envelope_hash TEXT NOT NULL,
+		envelope TEXT NOT NULL,
+		attempts INTEGER NOT NULL DEFAULT 0,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		expires_at DATETIME NOT NULL,
+		UNIQUE(peer_id, envelope_hash)
+	);
+	CREATE INDEX IF NOT EXISTS idx_pending_outbox_peer_expires ON pending_outbox(peer_id, expires_at);`
 
 	_, err = DB.Exec(query)
 	if err != nil {

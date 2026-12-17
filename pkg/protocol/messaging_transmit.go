@@ -47,17 +47,29 @@ type pendingDirectEntry struct {
 }
 
 const (
-	pendingDirectTTL     = 5 * time.Minute // max age before dropping
-	pendingDirectMaxPeer = 20              // max queued entries per peer
+	pendingDirectTTL       = 5 * time.Minute // max age for in-memory fallback when DB is unavailable
+	pendingDirectMaxPeer   = 20              // max in-memory fallback entries per peer
+	quickDirectDialTimeout = 2500 * time.Millisecond
 )
 
 var (
 	pendingDirectMu    sync.Mutex
-	pendingDirectQueue = make(map[string][]pendingDirectEntry) // peerID → []entry
+	pendingDirectQueue = make(map[string][]pendingDirectEntry) // peerID → []entry (fallback when DB is nil)
 )
 
-// enqueuePendingDirect adds an envelope to the per-peer retry queue.
+// enqueuePendingDirect persists an undelivered encrypted envelope to SQLite
+// pending_outbox (surviving app restarts), falling back to an in-memory queue
+// only when the database has not been initialized.
 func enqueuePendingDirect(peerID string, envelope string) {
+	if peerID == "" || envelope == "" {
+		return
+	}
+	if corestore.DB() != nil {
+		if err := corestore.SaveOutboxEntry(peerID, envelope, corestore.DefaultOutboxTTL); err == nil {
+			return
+		}
+	}
+
 	pendingDirectMu.Lock()
 	defer pendingDirectMu.Unlock()
 	list := pendingDirectQueue[peerID]
@@ -78,9 +90,45 @@ func enqueuePendingDirect(peerID string, envelope string) {
 }
 
 // DrainPendingDirectQueue is called when a peer reconnects.
-// It attempts to re-deliver all envelopes that previously failed for that peer.
+// It retries all persisted SQLite outbox entries (and any in-memory fallback
+// entries) for targetID, deleting each row only after confirmed delivery.
 func DrainPendingDirectQueue(ctx context.Context, h host.Host, targetID peer.ID) {
+	if h == nil || targetID == "" {
+		return
+	}
 	peerID := targetID.String()
+
+	if corestore.DB() != nil {
+		entries, err := corestore.LoadOutboxEntries(peerID)
+		if err == nil && len(entries) > 0 {
+			logger.Info().
+				Str("peerID", FormatPeerID(peerID)).
+				Int("count", len(entries)).
+				Msg("DrainPendingDirectQueue: retrying persisted SQLite outbox envelopes after reconnect")
+			for _, entry := range entries {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(100 * time.Millisecond):
+				}
+				if err := transmitEnvelopeWithQueue(ctx, h, targetID, entry.Envelope, false); err != nil {
+					_ = corestore.IncrementOutboxAttempts(entry.ID)
+					logger.Warn().
+						Err(err).
+						Int64("outbox_id", entry.ID).
+						Str("peerID", FormatPeerID(peerID)).
+						Msg("DrainPendingDirectQueue: retry failed, keeping envelope in persistent outbox")
+				} else {
+					_ = corestore.DeleteOutboxEntry(entry.ID)
+					logger.Info().
+						Int64("outbox_id", entry.ID).
+						Str("peerID", FormatPeerID(peerID)).
+						Msg("DrainPendingDirectQueue: persisted outbox envelope delivered")
+				}
+			}
+		}
+	}
+
 	pendingDirectMu.Lock()
 	list, ok := pendingDirectQueue[peerID]
 	if !ok || len(list) == 0 {
@@ -104,7 +152,7 @@ func DrainPendingDirectQueue(ctx context.Context, h host.Host, targetID peer.ID)
 	logger.Info().
 		Str("peerID", FormatPeerID(peerID)).
 		Int("count", len(toSend)).
-		Msg("DrainPendingDirectQueue: retrying failed direct-send envelopes after reconnect")
+		Msg("DrainPendingDirectQueue: retrying in-memory fallback envelopes after reconnect")
 
 	for _, env := range toSend {
 		// Small delay between retries to let the new connection stabilise
@@ -113,15 +161,56 @@ func DrainPendingDirectQueue(ctx context.Context, h host.Host, targetID peer.ID)
 			return
 		case <-time.After(100 * time.Millisecond):
 		}
-		if err := transmitEnvelope(ctx, h, targetID, env); err != nil {
+		if err := transmitEnvelopeWithQueue(ctx, h, targetID, env, false); err != nil {
 			logger.Warn().
 				Err(err).
 				Str("peerID", FormatPeerID(peerID)).
-				Msg("DrainPendingDirectQueue: retry failed, envelope dropped")
+				Msg("DrainPendingDirectQueue: in-memory fallback retry failed")
 		} else {
 			logger.Info().
 				Str("peerID", FormatPeerID(peerID)).
-				Msg("DrainPendingDirectQueue: envelope re-delivered successfully")
+				Msg("DrainPendingDirectQueue: in-memory envelope re-delivered successfully")
+		}
+	}
+}
+
+// DrainAllPendingOutbox retries persisted SQLite outbox entries across all
+// target peers (e.g. after an infrastructure/relay peer becomes reachable so
+// offline recipients can receive queued envelopes via mailbox).
+func DrainAllPendingOutbox(ctx context.Context, h host.Host) {
+	if h == nil || corestore.DB() == nil {
+		return
+	}
+	entries, err := corestore.LoadOutboxEntries("")
+	if err != nil || len(entries) == 0 {
+		return
+	}
+
+	logger.Info().Int("count", len(entries)).Msg("DrainAllPendingOutbox: flushing persisted outbox entries")
+	for _, entry := range entries {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+		targetID, err := peer.Decode(entry.PeerID)
+		if err != nil {
+			_ = corestore.DeleteOutboxEntry(entry.ID)
+			continue
+		}
+		if err := transmitEnvelopeWithQueue(ctx, h, targetID, entry.Envelope, false); err != nil {
+			_ = corestore.IncrementOutboxAttempts(entry.ID)
+			logger.Warn().
+				Err(err).
+				Int64("outbox_id", entry.ID).
+				Str("peerID", FormatPeerID(entry.PeerID)).
+				Msg("DrainAllPendingOutbox: retry failed, keeping envelope queued")
+		} else {
+			_ = corestore.DeleteOutboxEntry(entry.ID)
+			logger.Info().
+				Int64("outbox_id", entry.ID).
+				Str("peerID", FormatPeerID(entry.PeerID)).
+				Msg("DrainAllPendingOutbox: persisted outbox envelope delivered")
 		}
 	}
 }
@@ -681,6 +770,10 @@ func getPeerDialTimeout(ctx context.Context, h host.Host, target peer.ID) time.D
 }
 
 func transmitEnvelope(ctx context.Context, h host.Host, target peer.ID, finalWireEnvelope string) error {
+	return transmitEnvelopeWithQueue(ctx, h, target, finalWireEnvelope, true)
+}
+
+func transmitEnvelopeWithQueue(ctx context.Context, h host.Host, target peer.ID, finalWireEnvelope string, enqueueOnFailure bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -700,11 +793,28 @@ func transmitEnvelope(ctx context.Context, h host.Host, target peer.ID, finalWir
 		return nil
 	}
 
-	// Cek apakah ada koneksi aktif ke peer tersebut (direct maupun via relay)
+	// Cek apakah ada koneksi aktif ke peer tersebut (direct maupun via relay).
+	// Jika belum terhubung namun Peerstore menyimpan alamat cache, lakukan quick
+	// direct dial singkat sebelum fallback ke offline mailbox.
 	isConnected := len(h.Network().ConnsToPeer(target)) > 0
+	if !isConnected {
+		cachedAddrs := h.Peerstore().Addrs(target)
+		if len(cachedAddrs) > 0 {
+			quickCtx, cancelQuick := context.WithTimeout(ctx, quickDirectDialTimeout)
+			dialErr := h.Connect(quickCtx, peer.AddrInfo{ID: target, Addrs: cachedAddrs})
+			cancelQuick()
+			if dialErr == nil && len(h.Network().ConnsToPeer(target)) > 0 {
+				isConnected = true
+				logger.Info().Str("target", target.String()).Msg("transmitEnvelope: Quick direct dial succeeded via cached Peerstore addresses")
+			} else {
+				logger.Debug().Err(dialErr).Str("target", target.String()).Msg("transmitEnvelope: Quick direct dial failed, falling back to mailbox")
+			}
+		}
+	}
 
 	// FIX: Network switch — save the original (pre-signature-wrap) envelope
-	// so we can retry direct delivery if the send fails on a stale connection.
+	// so we can retry direct delivery if the send fails on a stale connection
+	// or if no offline mailbox relay is reachable.
 	originalEnvelope := finalWireEnvelope
 	directSendFailed := false
 
@@ -796,14 +906,15 @@ func transmitEnvelope(ctx context.Context, h host.Host, target peer.ID, finalWir
 	}
 
 	// FIX: Network switch — if a connected peer's direct send failed (stale QUIC
-	// connection during WiFi→mobile transition), store the original envelope in
-	// the pending queue so it can be retried when the peer reconnects, instead
-	// of being permanently lost if the mailbox also fails (e.g. no relay reachable).
-	if isConnected && directSendFailed {
+	// connection during WiFi→mobile transition), persist the original envelope
+	// before attempting mailbox upload so it can still be retried on reconnect.
+	enqueued := false
+	if enqueueOnFailure && isConnected && directSendFailed {
 		enqueuePendingDirect(target.String(), originalEnvelope)
+		enqueued = true
 		logger.Info().
 			Str("peerID", FormatPeerID(target.String())).
-			Msg("transmitEnvelope: Stale-connection failure — envelope queued for reconnect retry")
+			Msg("transmitEnvelope: Stale-connection failure — envelope queued in persistent outbox for reconnect retry")
 	}
 
 	// Wrap envelope with standard signature for spam-proof mailbox storage
@@ -838,10 +949,18 @@ func transmitEnvelope(ctx context.Context, h host.Host, target peer.ID, finalWir
 		Msg(">>> TARGET OFFLINE/UNREACHABLE: Storing message in offline mailbox")
 
 	// Return the actual storage outcome so callers do not mark a message sent
-	// while a background upload fails. Cancellation follows the caller.
+	// while a background upload fails. If no relay is reachable, persist the
+	// envelope in SQLite outbox so it automatically delivers when either the
+	// target peer or a relay reconnects (even across app restarts).
 	mailboxCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := StoreOfflineMessage(mailboxCtx, h, target, senderPubkeyB64, encodedEnvelope); err != nil {
+		if enqueueOnFailure && !enqueued {
+			enqueuePendingDirect(target.String(), originalEnvelope)
+			logger.Info().
+				Str("peerID", FormatPeerID(target.String())).
+				Msg("transmitEnvelope: Offline mailbox unavailable — envelope persisted to local SQLite outbox")
+		}
 		return err
 	}
 	logger.Info().Str("peerID", target.String()).Msg(">>> OFFLINE MAILBOX UPLOAD SUCCESSFUL")
