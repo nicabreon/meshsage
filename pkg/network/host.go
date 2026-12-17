@@ -485,35 +485,55 @@ func SavePeers(h host.Host, dataDir string) {
 	}
 }
 
-// LoadPeers imports addresses from a JSON file
-func LoadPeers(h host.Host, dataDir string) {
+// LoadPeerInfos parses saved peer addresses from peers.json into AddrInfo entries
+// suitable for Peerstore preloading or bootstrap fallback recovery.
+func LoadPeerInfos(dataDir string) []peer.AddrInfo {
+	if dataDir == "" {
+		return nil
+	}
 	filePath := dataDir + "/peers.json"
 	if _, err := os.Stat(filePath); os.IsNotExist(err) {
-		return
+		return nil
 	}
 
 	data, err := os.ReadFile(filePath)
 	if err != nil {
-		return
+		return nil
 	}
 
 	var peers map[string][]string
 	if err := json.Unmarshal(data, &peers); err != nil {
-		return
+		return nil
 	}
 
-	count := 0
+	infos := make([]peer.AddrInfo, 0, len(peers))
 	for idStr, addrs := range peers {
 		p, err := peer.Decode(idStr)
 		if err != nil {
 			continue
 		}
+		var maddrs []multiaddr.Multiaddr
 		for _, aStr := range addrs {
 			maddr, err := multiaddr.NewMultiaddr(aStr)
 			if err != nil {
 				continue
 			}
-			h.Peerstore().AddAddr(p, maddr, peerstore.AddressTTL)
+			maddrs = append(maddrs, maddr)
+		}
+		if len(maddrs) > 0 {
+			infos = append(infos, peer.AddrInfo{ID: p, Addrs: maddrs})
+		}
+	}
+	return infos
+}
+
+// LoadPeers imports addresses from a JSON file
+func LoadPeers(h host.Host, dataDir string) {
+	infos := LoadPeerInfos(dataDir)
+	count := 0
+	for _, info := range infos {
+		for _, maddr := range info.Addrs {
+			h.Peerstore().AddAddr(info.ID, maddr, peerstore.AddressTTL)
 			count++
 		}
 	}

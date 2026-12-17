@@ -25,6 +25,8 @@ type nodeRuntime struct {
 	cancel            context.CancelFunc
 	resumeCoordinator *resumeCoordinator
 	clientOnly        bool
+	dataDir           string
+	relaySource       chan peer.AddrInfo
 }
 
 var (

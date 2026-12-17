@@ -192,6 +192,7 @@ func main() {
 	if _, errPreKey := coreproto.EnsureLocalPreKeyStock(host.ID(), priv, coreproto.DefaultMinLocalPreKeys); errPreKey != nil {
 		logger.Warn().Err(errPreKey).Msg("Failed to initialize local X3DH pre-key stock on startup")
 	}
+	coreproto.SetupPEXService(host)
 	coreproto.SetupAliasService(host)
 	coreproto.SetupProfileService(host)
 	coreproto.SetupTimeService(host, *isDedicated)

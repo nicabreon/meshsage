@@ -2,6 +2,7 @@ package network
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/discovery"
@@ -19,6 +20,82 @@ const DiscoveryServiceTag = "p2p-core-messaging"
 // EnableMDNS determines whether local mDNS peer discovery is active.
 // Set to false by default on mobile to save battery and network interface wakeup overhead.
 var EnableMDNS bool = false
+
+var (
+	mdnsMu      sync.Mutex
+	mdnsService mdns.Service
+	mdnsHost    host.Host
+)
+
+// IsMDNSEnabled reports whether local mDNS discovery is currently enabled.
+func IsMDNSEnabled() bool {
+	mdnsMu.Lock()
+	defer mdnsMu.Unlock()
+	return EnableMDNS
+}
+
+// StopMDNS shuts down any active mDNS discovery service cleanly.
+func StopMDNS() {
+	mdnsMu.Lock()
+	svc := mdnsService
+	mdnsService = nil
+	mdnsHost = nil
+	mdnsMu.Unlock()
+	if svc != nil {
+		_ = svc.Close()
+	}
+}
+
+// SetMDNSEnabled dynamically enables or disables local LAN mDNS peer discovery
+// without restarting the libp2p host.
+func SetMDNSEnabled(h host.Host, enabled bool) error {
+	mdnsMu.Lock()
+	EnableMDNS = enabled
+	if !enabled {
+		svc := mdnsService
+		mdnsService = nil
+		mdnsHost = nil
+		mdnsMu.Unlock()
+		if svc != nil {
+			_ = svc.Close()
+			logger.Info().Msg("mDNS discovery disabled and stopped")
+		}
+		return nil
+	}
+	if h == nil {
+		mdnsMu.Unlock()
+		return nil
+	}
+	if mdnsService != nil && mdnsHost == h {
+		mdnsMu.Unlock()
+		return nil
+	}
+	oldSvc := mdnsService
+	mdnsService = nil
+	mdnsHost = nil
+	mdnsMu.Unlock()
+	if oldSvc != nil {
+		_ = oldSvc.Close()
+	}
+
+	svc := mdns.NewMdnsService(h, DiscoveryServiceTag, &mdnsNotifee{h: h})
+	if err := svc.Start(); err != nil {
+		logger.Error().Err(err).Msg("Failed to start mDNS service")
+		return err
+	}
+
+	mdnsMu.Lock()
+	if !EnableMDNS {
+		mdnsMu.Unlock()
+		_ = svc.Close()
+		return nil
+	}
+	mdnsService = svc
+	mdnsHost = h
+	mdnsMu.Unlock()
+	logger.Info().Msg("mDNS discovery started dynamically")
+	return nil
+}
 
 // mdnsNotifee gets notified when we find a new peer via mDNS
 type mdnsNotifee struct {
@@ -44,17 +121,19 @@ func (n *mdnsNotifee) HandlePeerFound(pi peer.AddrInfo) {
 // SetupDiscovery sets up mDNS discovery to automatically find local peers, and DHT routing discovery for global peers
 func SetupDiscovery(ctx context.Context, h host.Host) error {
 	// 1. Setup mDNS Service in background so it never blocks startup (if enabled)
-	if EnableMDNS {
+	if IsMDNSEnabled() {
 		go func() {
-			n := &mdnsNotifee{h: h}
-			s := mdns.NewMdnsService(h, DiscoveryServiceTag, n)
-			if err := s.Start(); err != nil {
+			if err := SetMDNSEnabled(h, true); err != nil {
 				logger.Error().Err(err).Msg("Failed to start mDNS service")
-			} else {
-				logger.Debug().Msg("mDNS service started successfully in background")
 			}
 		}()
 	}
+
+	// Ensure active mDNS listener stops cleanly when the node context cancels.
+	go func() {
+		<-ctx.Done()
+		StopMDNS()
+	}()
 
 	// 2. Setup DHT Rendezvous Discovery in the background
 	go func() {
