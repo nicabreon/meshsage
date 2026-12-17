@@ -24,7 +24,24 @@ var (
 	bootstrapRegistryMu    sync.RWMutex
 	customBootstrapSeeds   []peer.AddrInfo
 	learnedBootstrapRelays []peer.AddrInfo
+	dynamicBootstrapSeeds  []peer.AddrInfo
 )
+
+// setDynamicBootstrapSeeds stores verified seeds discovered via signed DNS TXT
+// or BitTorrent Mainline DHT (BEP-44) fallback configs.
+func setDynamicBootstrapSeeds(raw []string) []peer.AddrInfo {
+	var valid []string
+	for _, s := range raw {
+		if corenet.IsSupportedBootstrapMultiaddr(s) {
+			valid = append(valid, s)
+		}
+	}
+	parsed := parsePeerAddrs(valid)
+	bootstrapRegistryMu.Lock()
+	dynamicBootstrapSeeds = parsed
+	bootstrapRegistryMu.Unlock()
+	return parsed
+}
 
 // setCustomBootstrapSeeds updates user/community relay addresses used alongside
 // DefaultSeeds during initial recovery and ResumeNetwork.
@@ -62,6 +79,7 @@ func buildBootstrapTargets(defaultSeeds []string, dataDir string, localID peer.I
 
 	bootstrapRegistryMu.RLock()
 	all = append(all, customBootstrapSeeds...)
+	all = append(all, dynamicBootstrapSeeds...)
 	all = append(all, learnedBootstrapRelays...)
 	bootstrapRegistryMu.RUnlock()
 
