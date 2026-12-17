@@ -281,3 +281,13 @@ func TestNetworkStatsIncludeConnectedPeerSnapshot(t *testing.T) {
 	require.False(t, decoded.NodeRunning)
 	require.False(t, decoded.MailboxManaged)
 }
+
+func TestDefaultSeedsUseSupportedTransportsOnly(t *testing.T) {
+	require.NotEmpty(t, DefaultSeeds)
+	parsed := parsePeerAddrs(DefaultSeeds)
+	require.NotEmpty(t, parsed)
+	for _, seed := range DefaultSeeds {
+		require.NotContains(t, seed, "/tcp/", "host only registers QUIC and WebRTC Direct transports")
+		require.True(t, strings.Contains(seed, "/quic-v1/") || strings.Contains(seed, "/webrtc-direct/"), "seed must use a supported transport: %s", seed)
+	}
+}

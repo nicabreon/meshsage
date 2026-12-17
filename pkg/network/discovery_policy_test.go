@@ -15,9 +15,10 @@ func TestBroadRendezvousPolicy(t *testing.T) {
 		wantCallback bool
 	}{
 		{name: "forced client with three infrastructure peers skips broad calls", forced: true, infraPeers: 3, wantRun: false},
-		{name: "forced client below threshold keeps fallback", forced: true, infraPeers: 2, wantRun: true, wantCallback: true},
+		{name: "forced client with single infrastructure peer skips broad calls", forced: true, infraPeers: 1, wantRun: false},
 		{name: "forced client with no infrastructure keeps fallback", forced: true, infraPeers: 0, wantRun: true, wantCallback: true},
 		{name: "hybrid keeps broad rendezvous", forced: false, infraPeers: 3, wantRun: true, wantCallback: true},
+		{name: "hybrid with single infrastructure peer keeps broad rendezvous", forced: false, infraPeers: 1, wantRun: true, wantCallback: true},
 	}
 
 	for _, tc := range tests {
