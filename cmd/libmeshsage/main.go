@@ -1110,10 +1110,13 @@ func reconnectDefaultSeeds(ctx context.Context, h host.Host, seeds []peer.AddrIn
 				dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 				defer cancel()
 				logger.Info().Str("peer", info.ID.String()).Msg("Attempting to reconnect to seed peer")
+				startDial := time.Now()
 				if err := h.Connect(dialCtx, info); err != nil {
+					coreproto.GlobalRelayHealth.RecordFailure(info.ID)
 					logger.Warn().Err(err).Str("peer", info.ID.String()).Msg("Failed to reconnect to seed peer")
 					return err
 				}
+				coreproto.GlobalRelayHealth.RecordSuccess(info.ID, time.Since(startDial))
 				logger.Info().Str("peer", info.ID.String()).Msg("Successfully reconnected to seed peer")
 				return nil
 			},
