@@ -235,6 +235,13 @@ func nodeResourceLimits(ramBytes uint64, highWater int, clientOnly bool) rcmgr.C
 	return limits.Build(defaults)
 }
 
+// clientConnectionLimits returns lean ConnManager watermarks for mobile and
+// client-only nodes to reduce idle QUIC keep-alive overhead and battery drain
+// while preserving active relays and active chats.
+func clientConnectionLimits() (lowWater, highWater int) {
+	return 6, 16
+}
+
 // NewNode creates a new libp2p host.
 func NewNode(ctx context.Context, cfg Config) (host.Host, error) {
 	if cfg.PrivateKey == nil {
@@ -255,8 +262,7 @@ func NewNode(ctx context.Context, cfg Config) (host.Host, error) {
 	maxReservations := 1000
 
 	if IsClientOnly() || isAndroid {
-		lowWater = 15
-		highWater = 40
+		lowWater, highWater = clientConnectionLimits()
 	} else if IsDedicated {
 		lowWater, highWater, maxReservations = autoDetectRelayLimits()
 	}
