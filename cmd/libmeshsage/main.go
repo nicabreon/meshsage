@@ -24,6 +24,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -745,6 +746,10 @@ func SendDirectMessage(targetStr, contentStr *C.char) (ret *C.char) {
 	// Use the msgID returned directly from SendMessage (single source of truth)
 	msgID, err := coreproto.SendMessage(globalCtx, globalHost, globalPriv, targetID, content)
 	if err != nil {
+		if errors.Is(err, coreproto.ErrMessageQueued) && msgID != "" {
+			coreproto.TrackMsgSent()
+			return C.CString("queued:" + msgID)
+		}
 		return C.CString("Failed to send: " + err.Error())
 	}
 	coreproto.TrackMsgSent() // Track outgoing logical message

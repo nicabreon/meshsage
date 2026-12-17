@@ -307,6 +307,7 @@ func InitDatabase(dbPath string) error {
 	CREATE TABLE IF NOT EXISTS pending_outbox (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		peer_id TEXT NOT NULL,
+		msg_id TEXT NOT NULL DEFAULT '',
 		envelope_hash TEXT NOT NULL,
 		envelope TEXT NOT NULL,
 		attempts INTEGER NOT NULL DEFAULT 0,
@@ -337,6 +338,9 @@ func InitDatabase(dbPath string) error {
 	}
 	if err := EnsureColumn("prekeys", "public_consumed", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return fmt.Errorf("failed to migrate prekey consumption state: %w", err)
+	}
+	if err := EnsureColumn("pending_outbox", "msg_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return fmt.Errorf("failed to migrate pending_outbox msg_id: %w", err)
 	}
 
 	// Database versioning & migration runner

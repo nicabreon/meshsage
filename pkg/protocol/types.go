@@ -75,6 +75,8 @@ const (
 	MsgTypeProfileKeyShare = "profile_key_share"
 	MsgTypeProfileUpdate   = "profile_update"
 
+	StatusQueued    = "queued"
+	StatusSent      = "sent"
 	StatusDelivered = "delivered"
 	StatusRead      = "read"
 )
