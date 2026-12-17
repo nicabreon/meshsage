@@ -76,6 +76,17 @@ func TestSmallRelayResourceManagerAdmitsWatermark(t *testing.T) {
 	}
 }
 
+func TestClientConnectionLimitsStayLeanForMobile(t *testing.T) {
+	low, high := clientConnectionLimits()
+	if low < 4 || low >= high || high > 20 {
+		t.Fatalf("clientConnectionLimits() = (%d, %d); expected lean mobile bounds 4 <= low < high <= 20", low, high)
+	}
+	limiter := rcmgr.NewFixedLimiter(nodeResourceLimits(4<<30, high, true))
+	if got := limiter.GetSystemLimits().GetConnTotalLimit(); got < high {
+		t.Fatalf("client system connection limit %d < highWater %d", got, high)
+	}
+}
+
 func TestClientResourceLimitsRemainBounded(t *testing.T) {
 	limiter := rcmgr.NewFixedLimiter(nodeResourceLimits(16<<30, 40, true))
 	system := limiter.GetSystemLimits()

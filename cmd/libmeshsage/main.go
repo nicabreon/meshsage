@@ -661,14 +661,10 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 
 		for {
 			seedsInfo := buildBootstrapTargets(DefaultSeeds, dataDir, host.ID())
-			allConnected := len(seedsInfo) > 0
-			for _, seed := range seedsInfo {
-				if !peerHasConnections(host.Network(), seed.ID) {
-					allConnected = false
-					break
-				}
-			}
-			if periodicSeedRecoveryDue(isClientOnly, allConnected, resumeCoordinator.LastStarted(), time.Now()) {
+			quorumMet := hasHealthyRelayQuorum(seedsInfo, func(id peer.ID) bool {
+				return peerHasConnections(host.Network(), id)
+			}, defaultTargetHealthyRelays)
+			if periodicSeedRecoveryDue(isClientOnly, quorumMet, resumeCoordinator.LastStarted(), time.Now()) {
 				targets := seedsInfo
 				resumeCoordinator.Start(globalCtx, func(ctx context.Context) {
 					reconnectDefaultSeeds(ctx, host, targets, defaultResumeRetryDelays())
@@ -1102,8 +1098,9 @@ func reconnectDefaultSeeds(ctx context.Context, h host.Host, seeds []peer.AddrIn
 	if h == nil || ctx == nil || ctx.Err() != nil {
 		return
 	}
+	opts := defaultClientReconnectOptions()
 	if s, ok := h.Network().(*swarm.Swarm); ok {
-		reconnectPeers(ctx, seeds, retryDelays,
+		reconnectPeersWithOptions(ctx, seeds, retryDelays, opts,
 			func(id peer.ID) bool { return resumePeerHealthy(ctx, h, id) },
 			s.Backoff().Clear,
 			func(ctx context.Context, info peer.AddrInfo) error {
@@ -1123,12 +1120,18 @@ func reconnectDefaultSeeds(ctx context.Context, h host.Host, seeds []peer.AddrIn
 		)
 		return
 	}
-	reconnectPeers(ctx, seeds, retryDelays,
+	reconnectPeersWithOptions(ctx, seeds, retryDelays, opts,
 		func(id peer.ID) bool { return resumePeerHealthy(ctx, h, id) }, nil,
 		func(ctx context.Context, info peer.AddrInfo) error {
 			dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			defer cancel()
-			return h.Connect(dialCtx, info)
+			startDial := time.Now()
+			if err := h.Connect(dialCtx, info); err != nil {
+				coreproto.GlobalRelayHealth.RecordFailure(info.ID)
+				return err
+			}
+			coreproto.GlobalRelayHealth.RecordSuccess(info.ID, time.Since(startDial))
+			return nil
 		},
 	)
 }

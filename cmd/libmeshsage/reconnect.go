@@ -16,10 +16,50 @@ import (
 var resumeRetryDelays = []time.Duration{0, time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}
 
 const (
-	clientSeedProbeInterval  = 5 * time.Minute
-	maxLearnedRelays         = 32
-	maxCachedFallbackTargets = 12
+	clientSeedProbeInterval    = 5 * time.Minute
+	maxLearnedRelays           = 32
+	maxCachedFallbackTargets   = 12
+	defaultTargetHealthyRelays = 2
+	defaultReconnectWaveSize   = 3
 )
+
+// reconnectOptions controls quorum short-circuiting, staged wave concurrency,
+// and failure cooldown skipping during reconnect rounds.
+type reconnectOptions struct {
+	TargetHealthy int                // stop dialing once this many targets are healthy (<= 0 means all)
+	WaveSize      int                // max concurrent dials per wave (<= 0 means all remaining in one wave)
+	InCooldown    func(peer.ID) bool // optional predicate to skip cooling-down targets when alternatives exist
+}
+
+func defaultClientReconnectOptions() reconnectOptions {
+	return reconnectOptions{
+		TargetHealthy: defaultTargetHealthyRelays,
+		WaveSize:      defaultReconnectWaveSize,
+		InCooldown:    coreproto.GlobalRelayHealth.IsCoolingDown,
+	}
+}
+
+// hasHealthyRelayQuorum reports whether enough bootstrap targets are already
+// connected to satisfy the desired relay quorum.
+func hasHealthyRelayQuorum(targets []peer.AddrInfo, isConnected func(peer.ID) bool, targetQuorum int) bool {
+	if len(targets) == 0 {
+		return false
+	}
+	needed := targetQuorum
+	if needed <= 0 || needed > len(targets) {
+		needed = len(targets)
+	}
+	connected := 0
+	for _, t := range targets {
+		if isConnected(t.ID) {
+			connected++
+			if connected >= needed {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 var (
 	bootstrapRegistryMu    sync.RWMutex
@@ -238,7 +278,51 @@ func reconnectPeers(
 	clearBackoff func(peer.ID),
 	connect func(context.Context, peer.AddrInfo) error,
 ) {
+	reconnectPeersWithOptions(ctx, targets, retryDelays, reconnectOptions{}, isHealthy, clearBackoff, connect)
+}
+
+// reconnectPeersWithOptions retries targets in bounded rounds with optional
+// healthy-relay quorum short-circuiting, staged wave dialing, and cooldown skipping.
+func reconnectPeersWithOptions(
+	ctx context.Context,
+	targets []peer.AddrInfo,
+	retryDelays []time.Duration,
+	opts reconnectOptions,
+	isHealthy func(peer.ID) bool,
+	clearBackoff func(peer.ID),
+	connect func(context.Context, peer.AddrInfo) error,
+) {
 	targets = groupPeerAddrs(targets)
+	if len(targets) == 0 {
+		return
+	}
+	targetHealthy := opts.TargetHealthy
+	if targetHealthy > len(targets) {
+		targetHealthy = len(targets)
+	}
+	waveSize := opts.WaveSize
+	if waveSize <= 0 {
+		waveSize = len(targets)
+	}
+
+	dialWave := func(wave []peer.AddrInfo) {
+		var attempts sync.WaitGroup
+		for _, target := range wave {
+			if ctx.Err() != nil {
+				break
+			}
+			if clearBackoff != nil {
+				clearBackoff(target.ID)
+			}
+			attempts.Add(1)
+			go func(target peer.AddrInfo) {
+				defer attempts.Done()
+				_ = connect(ctx, target)
+			}(target)
+		}
+		attempts.Wait()
+	}
+
 	for _, delay := range retryDelays {
 		if delay > 0 {
 			timer := time.NewTimer(delay)
@@ -253,35 +337,75 @@ func reconnectPeers(
 			return
 		}
 
-		var attempts sync.WaitGroup
 		healthy := make(map[peer.ID]bool, len(targets))
+		healthyCount := 0
+		var ready []peer.AddrInfo
+		var coolingDown []peer.AddrInfo
+
 		for _, target := range targets {
 			if ctx.Err() != nil {
-				break
+				return
 			}
-			healthy[target.ID] = isHealthy(target.ID)
-			if healthy[target.ID] {
+			if isHealthy(target.ID) {
+				healthy[target.ID] = true
+				healthyCount++
+				if targetHealthy > 0 && healthyCount >= targetHealthy {
+					return
+				}
 				continue
 			}
-			if clearBackoff != nil {
-				clearBackoff(target.ID)
+			if opts.InCooldown != nil && opts.InCooldown(target.ID) {
+				coolingDown = append(coolingDown, target)
+			} else {
+				ready = append(ready, target)
 			}
-			attempts.Add(1)
-			go func(target peer.AddrInfo) {
-				defer attempts.Done()
-				connect(ctx, target)
-			}(target)
 		}
-		attempts.Wait()
 
-		allHealthy := len(targets) > 0
-		for _, target := range targets {
-			if !healthy[target.ID] && !isHealthy(target.ID) {
-				allHealthy = false
-				break
+		if targetHealthy <= 0 && healthyCount == len(targets) {
+			return
+		}
+
+		runWaves := func(list []peer.AddrInfo) bool {
+			for start := 0; start < len(list); start += waveSize {
+				if ctx.Err() != nil {
+					return true
+				}
+				end := start + waveSize
+				if end > len(list) {
+					end = len(list)
+				}
+				wave := list[start:end]
+				dialWave(wave)
+				for _, target := range wave {
+					if !healthy[target.ID] && isHealthy(target.ID) {
+						healthy[target.ID] = true
+						healthyCount++
+					}
+				}
+				if targetHealthy > 0 && healthyCount >= targetHealthy {
+					return true
+				}
+			}
+			return false
+		}
+
+		if runWaves(ready) {
+			return
+		}
+		// Only dial cooling-down targets if we still have zero healthy relays
+		// so we avoid wasting mobile data/battery on known-failing relays when
+		// at least one relay is already up or ready candidates succeeded.
+		if healthyCount == 0 && len(coolingDown) > 0 {
+			if runWaves(coolingDown) {
+				return
 			}
 		}
-		if allHealthy {
+
+		if targetHealthy > 0 {
+			if healthyCount >= targetHealthy {
+				return
+			}
+		} else if healthyCount == len(targets) {
 			return
 		}
 	}

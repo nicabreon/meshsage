@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -363,4 +364,107 @@ func TestBuildBootstrapTargetsCombinesSeedsCustomLearnedAndCachedPeers(t *testin
 	require.True(t, ids[cachedPublicPeer.ID()], "cached public peer from peers.json must be included as fallback")
 	require.False(t, ids[cachedPrivatePeer.ID()], "private LAN-only cached peer must not pollute WAN fallback")
 	require.False(t, ids[selfPeer.ID()], "self peer ID must be excluded")
+}
+
+func TestReconnectStopsAtHealthyQuorumWithoutDialingRemainingTargets(t *testing.T) {
+	targets := []peer.AddrInfo{
+		{ID: peer.ID("relay-1")},
+		{ID: peer.ID("relay-2")},
+		{ID: peer.ID("relay-3")},
+		{ID: peer.ID("relay-4")},
+		{ID: peer.ID("relay-5")},
+		{ID: peer.ID("relay-6")},
+	}
+	var mu sync.Mutex
+	connected := map[peer.ID]bool{}
+	dialed := map[peer.ID]int{}
+	var active atomic.Int32
+	var maxActive atomic.Int32
+
+	reconnectPeersWithOptions(
+		context.Background(),
+		targets,
+		[]time.Duration{0, 0, 0},
+		reconnectOptions{TargetHealthy: 2, WaveSize: 3},
+		func(id peer.ID) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return connected[id]
+		},
+		nil,
+		func(_ context.Context, info peer.AddrInfo) error {
+			cur := active.Add(1)
+			for prev := maxActive.Load(); cur > prev && !maxActive.CompareAndSwap(prev, cur); prev = maxActive.Load() {
+			}
+			time.Sleep(15 * time.Millisecond)
+			active.Add(-1)
+
+			mu.Lock()
+			dialed[info.ID]++
+			if info.ID == peer.ID("relay-1") || info.ID == peer.ID("relay-2") {
+				connected[info.ID] = true
+			}
+			mu.Unlock()
+			return nil
+		},
+	)
+
+	require.LessOrEqual(t, maxActive.Load(), int32(3), "wave concurrency must not exceed WaveSize")
+	require.Equal(t, 1, dialed[peer.ID("relay-1")])
+	require.Equal(t, 1, dialed[peer.ID("relay-2")])
+	require.Equal(t, 1, dialed[peer.ID("relay-3")])
+	require.Zero(t, dialed[peer.ID("relay-4")], "must short-circuit after wave 1 meets TargetHealthy=2")
+	require.Zero(t, dialed[peer.ID("relay-5")], "must short-circuit after wave 1 meets TargetHealthy=2")
+	require.Zero(t, dialed[peer.ID("relay-6")], "must short-circuit after wave 1 meets TargetHealthy=2")
+}
+
+func TestReconnectSkipsCoolingDownPeersWhenHealthyPeerExists(t *testing.T) {
+	targets := []peer.AddrInfo{
+		{ID: peer.ID("healthy-relay")},
+		{ID: peer.ID("dead-cooldown-relay")},
+		{ID: peer.ID("ready-backup-relay")},
+	}
+	var mu sync.Mutex
+	connected := map[peer.ID]bool{peer.ID("healthy-relay"): true}
+	dialed := map[peer.ID]int{}
+
+	reconnectPeersWithOptions(
+		context.Background(),
+		targets,
+		[]time.Duration{0},
+		reconnectOptions{
+			TargetHealthy: 2,
+			WaveSize:      2,
+			InCooldown: func(id peer.ID) bool {
+				return id == peer.ID("dead-cooldown-relay")
+			},
+		},
+		func(id peer.ID) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return connected[id]
+		},
+		nil,
+		func(_ context.Context, info peer.AddrInfo) error {
+			mu.Lock()
+			dialed[info.ID]++
+			if info.ID == peer.ID("ready-backup-relay") {
+				connected[info.ID] = true
+			}
+			mu.Unlock()
+			return nil
+		},
+	)
+
+	require.Zero(t, dialed[peer.ID("healthy-relay")], "already healthy relay must not be redialed")
+	require.Zero(t, dialed[peer.ID("dead-cooldown-relay")], "cooling-down dead relay must be skipped")
+	require.Equal(t, 1, dialed[peer.ID("ready-backup-relay")], "ready non-cooldown backup relay must be dialed")
+}
+
+func TestHasHealthyRelayQuorum(t *testing.T) {
+	targets := []peer.AddrInfo{{ID: "r1"}, {ID: "r2"}, {ID: "r3"}, {ID: "r4"}}
+	require.False(t, hasHealthyRelayQuorum(targets, func(id peer.ID) bool { return id == "r1" }, 2))
+	require.True(t, hasHealthyRelayQuorum(targets, func(id peer.ID) bool { return id == "r1" || id == "r3" }, 2))
+	require.True(t, hasHealthyRelayQuorum([]peer.AddrInfo{{ID: "only"}}, func(id peer.ID) bool { return id == "only" }, 2))
+	require.False(t, hasHealthyRelayQuorum(nil, func(peer.ID) bool { return true }, 2))
 }
