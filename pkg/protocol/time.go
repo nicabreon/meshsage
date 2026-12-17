@@ -88,6 +88,44 @@ func SetupTimeService(h host.Host, isDedicated bool) {
 // this bound comes from a spoofed, corrupted, or misbehaving response.
 const maxNTPAdjust = 48 * time.Hour
 
+// ntpQueryFunc defaults to QueryNTP and can be overridden in tests.
+var ntpQueryFunc = QueryNTP
+
+var defaultNTPServers = []string{
+	"pool.ntp.org:123",
+	"time.google.com:123",
+}
+
+// SyncTimeWithNTP performs a single bounded NTP sync attempt across default
+// public NTP servers. It returns true if a valid offset within maxNTPAdjust
+// was applied, or false when NTP is unavailable (allowing graceful fallback to
+// the local system clock).
+func SyncTimeWithNTP(ctx context.Context) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	for _, server := range defaultNTPServers {
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
+		t, err := ntpQueryFunc(server)
+		if err != nil {
+			logger.Debug().Str("server", server).Err(err).Msg("TIME SYNC: NTP server query failed, trying next")
+			continue
+		}
+		offset := t.Sub(time.Now())
+		if offset > maxNTPAdjust || offset < -maxNTPAdjust {
+			logger.Warn().Str("server", server).Str("offset", offset.String()).Msg("TIME SYNC: NTP offset beyond sanity bound, ignoring sample")
+			continue
+		}
+		SetVirtualTimeOffset(offset)
+		logger.Info().Str("server", server).Str("offset", offset.String()).Msg("TIME SYNC: Synchronized virtual clock via public NTP fallback")
+		return true
+	}
+	logger.Info().Msg("TIME SYNC: Public NTP fallback unavailable; continuing with local system clock")
+	return false
+}
+
 // QueryNTP queries an NTP server and returns the absolute network time.
 // The response is validated for length, mode, leap indicator and stratum, and
 // the resulting wall-clock window is bounded so a short or spoofed UDP
@@ -167,9 +205,12 @@ func StartNTPPeriodicSync(ctx context.Context) {
 	}()
 }
 
-// SyncTimeWithRelays queries all seed peers, calculates estimated times and updates the local virtual clock offset using the median
+// SyncTimeWithRelays queries all seed peers, calculates estimated times and
+// updates the local virtual clock offset using the median. When no seed relay
+// is reachable, it falls back to public NTP and finally degrades gracefully to
+// the local system clock when completely offline.
 func SyncTimeWithRelays(ctx context.Context, h host.Host, seedIDs []peer.ID) {
-	if len(seedIDs) == 0 {
+	if ctx != nil && ctx.Err() != nil {
 		return
 	}
 
@@ -177,70 +218,78 @@ func SyncTimeWithRelays(ctx context.Context, h host.Host, seedIDs []peer.ID) {
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 
-	for _, p := range seedIDs {
-		if p == h.ID() {
-			continue
+	if h != nil && len(seedIDs) > 0 {
+		for _, p := range seedIDs {
+			if p == h.ID() {
+				continue
+			}
+			wg.Add(1)
+			go func(peerID peer.ID) {
+				defer wg.Done()
+
+				dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				defer cancel()
+
+				s, err := openMeshsageStream(dialCtx, h, peerID, TimeProtocolID)
+				if err != nil {
+					return
+				}
+				defer s.Close()
+
+				// Bound the response read independently of the dial: a relay that
+				// accepts the stream and never answers must not wedge this probe
+				// (and the wg.Wait below) forever.
+				if err := s.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+					return
+				}
+
+				t1 := time.Now()
+				req := TimeRequest{
+					Version:      "1.0.0",
+					ClientTimeMs: t1.UnixNano() / int64(time.Millisecond),
+				}
+				reqBytes, _ := json.Marshal(req)
+				_, _ = s.Write(append(reqBytes, '\n'))
+
+				buf := bufio.NewReader(s)
+				respLine, err := buf.ReadString('\n')
+				if err != nil {
+					return
+				}
+				t2 := time.Now()
+
+				var resp TimeResponse
+				if err := json.Unmarshal([]byte(strings.TrimSpace(respLine)), &resp); err != nil {
+					return
+				}
+
+				rtt := t2.Sub(t1)
+				relayTime := time.Unix(0, resp.RelayTimeMs*int64(time.Millisecond))
+				estimatedRelayTime := relayTime.Add(rtt / 2)
+				offset := estimatedRelayTime.Sub(t2)
+
+				mu.Lock()
+				offsets = append(offsets, offset)
+				mu.Unlock()
+			}(p)
 		}
-		wg.Add(1)
-		go func(peerID peer.ID) {
-			defer wg.Done()
 
-			dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			defer cancel()
-
-			s, err := openMeshsageStream(dialCtx, h, peerID, TimeProtocolID)
-			if err != nil {
-				return
-			}
-			defer s.Close()
-
-			// Bound the response read independently of the dial: a relay that
-			// accepts the stream and never answers must not wedge this probe
-			// (and the wg.Wait below) forever.
-			if err := s.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
-				return
-			}
-
-			t1 := time.Now()
-			req := TimeRequest{
-				Version:      "1.0.0",
-				ClientTimeMs: t1.UnixNano() / int64(time.Millisecond),
-			}
-			reqBytes, _ := json.Marshal(req)
-			_, _ = s.Write(append(reqBytes, '\n'))
-
-			buf := bufio.NewReader(s)
-			respLine, err := buf.ReadString('\n')
-			if err != nil {
-				return
-			}
-			t2 := time.Now()
-
-			var resp TimeResponse
-			if err := json.Unmarshal([]byte(strings.TrimSpace(respLine)), &resp); err != nil {
-				return
-			}
-
-			rtt := t2.Sub(t1)
-			relayTime := time.Unix(0, resp.RelayTimeMs*int64(time.Millisecond))
-			estimatedRelayTime := relayTime.Add(rtt / 2)
-			offset := estimatedRelayTime.Sub(t2)
-
-			mu.Lock()
-			offsets = append(offsets, offset)
-			mu.Unlock()
-		}(p)
+		wg.Wait()
 	}
 
-	wg.Wait()
-
 	if len(offsets) == 0 {
-		logger.Warn().Msg("TIME SYNC: Failed to sync time with any seed peer")
+		logger.Warn().Msg("TIME SYNC: Failed to sync time with any seed peer; falling back to public NTP")
+		SyncTimeWithNTP(ctx)
 		return
 	}
 
 	sortOffsets(offsets)
 	medianOffset := offsets[len(offsets)/2]
+	if medianOffset > maxNTPAdjust || medianOffset < -maxNTPAdjust {
+		logger.Warn().Str("offset", medianOffset.String()).Msg("TIME SYNC: Relay median offset beyond sanity bound; falling back to public NTP")
+		SyncTimeWithNTP(ctx)
+		return
+	}
 
 	SetVirtualTimeOffset(medianOffset)
 	logger.Info().Str("offset", medianOffset.String()).Msg("TIME SYNC: Successfully synchronized virtual clock with seeds")
