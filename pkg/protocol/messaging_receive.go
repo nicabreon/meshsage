@@ -519,6 +519,34 @@ func isCallSignal(content string) bool {
 	return false
 }
 
+// maxCallSignalAge is how long call signaling stays actionable. The caller
+// gives up after 45 seconds, so an older offer must never ring.
+const maxCallSignalAge = 90 * time.Second
+
+// expireStaleCallSignal handles signaling that arrived too late, for example
+// from a mailbox. Stale offers are returned marked "stale" so the app can log a
+// missed call; every other stale signal is dropped (keep=false).
+func expireStaleCallSignal(content string, timestampNano int64) (result string, keep bool) {
+	if timestampNano <= 0 || GetVirtualTime().Sub(time.Unix(0, timestampNano)) <= maxCallSignalAge {
+		return content, true
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(content), &payload); err != nil || payload["action"] != "offer" {
+		return "", false
+	}
+	// The SDP is useless now; keep only what the call log needs.
+	marked, err := json.Marshal(map[string]any{
+		"msg_type": "call_signal",
+		"action":   "offer",
+		"isVideo":  payload["isVideo"] == true,
+		"stale":    true,
+	})
+	if err != nil {
+		return "", false
+	}
+	return string(marked), true
+}
+
 func pushDecryptionErrorToUI(h host.Host, senderID peer.ID, errStr string) {
 	logger.Error().Str("senderID", senderID.String()).Str("error", errStr).Msg("Decryption failed (suppressed from UI, auto-renegotiating if needed)")
 }
@@ -761,7 +789,14 @@ func handleIncomingPayload(ctx context.Context, h host.Host, senderID peer.ID, e
 		}
 
 		// Persist to SQLite only for actual user-visible chat messages
-		if !isCallSignal(env.Content) {
+		if isCallSignal(env.Content) {
+			content, keep := expireStaleCallSignal(env.Content, env.Timestamp)
+			if !keep {
+				logger.Info().Str("senderID", senderID.String()).Str("msgID", env.ID).Msg("Dropped stale call signaling")
+				return true
+			}
+			env.Content = content
+		} else {
 			if err := corestore.SaveMessage(senderID.String(), h.ID().String(), env.Content, env.ID, msgHash, "direct", "unread", env.Timestamp); err != nil {
 				return false
 			}

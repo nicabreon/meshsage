@@ -85,6 +85,9 @@ func TestPEXRateLimitsRepeatedRequestsFromSamePeer(t *testing.T) {
 	require.NoError(t, err)
 	relay1.Peerstore().AddAddrs(relay2.ID(), []multiaddr.Multiaddr{pubQuic}, peerstore.PermanentAddrTTL)
 
+	// Identify runs asynchronously; relay1 only shares peers it knows are infra.
+	require.Eventually(t, func() bool { return isPeerInfrastructure(relay1, relay2.ID()) }, 2*time.Second, 5*time.Millisecond)
+
 	// First PEX request succeeds.
 	learned, err := FetchPEXRelays(context.Background(), client, relay1.ID())
 	require.NoError(t, err)

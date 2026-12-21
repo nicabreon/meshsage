@@ -23,8 +23,12 @@ var HasActiveSessionFn func(peerID string) bool
 var (
 	explicitAllowedPeers sync.Map // map[peer.ID]struct{}
 	trustedRelays        sync.Map // map[peer.ID]struct{} (custom + Ed25519-signed dynamic relays)
-	evictedRelays        sync.Map // map[peer.ID]struct{} (repeatedly failing / evicted PEX relays)
+	evictedRelays        sync.Map // map[peer.ID]time.Time (repeatedly failing PEX relays → when the eviction ends)
 )
+
+// relayEvictionTTL bounds an eviction. Failures cannot always be told apart
+// from a bad local network, so an evicted relay always gets another chance.
+const relayEvictionTTL = 10 * time.Minute
 
 // AllowPeerExplicitly registers a peer ID to be temporarily allowed by the connection gater.
 func AllowPeerExplicitly(p peer.ID) {
@@ -56,20 +60,33 @@ func RevokeTrustedRelay(p peer.ID) {
 }
 
 // MarkRelayEvicted revokes a repeatedly failing PEX relay and marks it evicted
-// so the connection gater does not waste outgoing dials on it.
+// for relayEvictionTTL so the connection gater does not waste outgoing dials on it.
 func MarkRelayEvicted(p peer.ID) {
 	if p == "" {
 		return
 	}
 	trustedRelays.Delete(p)
 	explicitAllowedPeers.Delete(p)
-	evictedRelays.Store(p, struct{}{})
+	evictedRelays.Store(p, time.Now().Add(relayEvictionTTL))
 }
 
-// IsRelayEvicted reports whether a relay peer was evicted from the dynamic pool.
+// UnmarkRelayEvicted lifts an eviction once the relay proved to be reachable.
+func UnmarkRelayEvicted(p peer.ID) {
+	evictedRelays.Delete(p)
+}
+
+// IsRelayEvicted reports whether a relay peer is currently evicted from the
+// dynamic pool. Expired evictions are removed.
 func IsRelayEvicted(p peer.ID) bool {
-	_, ok := evictedRelays.Load(p)
-	return ok
+	v, ok := evictedRelays.Load(p)
+	if !ok {
+		return false
+	}
+	if until, ok := v.(time.Time); ok && time.Now().Before(until) {
+		return true
+	}
+	evictedRelays.CompareAndDelete(p, v)
+	return false
 }
 
 // ClearEvictedRelays clears evicted relay records (primarily for tests/reset).
@@ -161,7 +178,7 @@ func (g *RestrictedConnectionGater) isAllowed(p peer.ID) bool {
 	}
 
 	// 2.5. Tolak relay PEX yang sudah di-evict akibat gagal berulang
-	if _, evicted := evictedRelays.Load(p); evicted {
+	if IsRelayEvicted(p) {
 		return false
 	}
 

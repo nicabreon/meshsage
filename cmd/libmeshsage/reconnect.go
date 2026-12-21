@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
 	corenet "github.com/nicabreon/meshsage/pkg/network"
@@ -144,17 +145,19 @@ func buildBootstrapTargets(defaultSeeds []string, dataDir string, localID peer.I
 	trustedRaw = append(trustedRaw, customBootstrapSeeds...)
 	trustedRaw = append(trustedRaw, dynamicBootstrapSeeds...)
 	// Evict repeatedly unreachable learned PEX relays so dead entries don't
-	// waste reconnect attempts or crowd out healthy relays.
-	liveLearned := learnedBootstrapRelays[:0]
+	// waste reconnect attempts or crowd out healthy relays. They stay in the
+	// learned list (bounded by maxLearnedRelays) and are retried once the
+	// eviction expires, with a clean failure streak.
 	for _, info := range learnedBootstrapRelays {
 		if coreproto.GlobalRelayHealth.ShouldEvict(info.ID) {
 			corenet.MarkRelayEvicted(info.ID)
+			coreproto.GlobalRelayHealth.ForgiveFailures(info.ID)
+		}
+		if corenet.IsRelayEvicted(info.ID) {
 			continue
 		}
-		liveLearned = append(liveLearned, info)
 		untrustedRaw = append(untrustedRaw, info)
 	}
-	learnedBootstrapRelays = liveLearned
 	bootstrapRegistryMu.Unlock()
 
 	if dataDir != "" {
@@ -208,6 +211,20 @@ func buildBootstrapTargets(defaultSeeds []string, dataDir string, localID peer.I
 	rankedTrusted := coreproto.GlobalRelayHealth.RankAddrInfos(trustedFiltered)
 	rankedUntrusted := coreproto.GlobalRelayHealth.RankAddrInfos(untrustedFiltered)
 	return append(rankedTrusted, rankedUntrusted...)
+}
+
+// recordRelayDial updates relay health after a reconnect dial. When this node
+// has no connection to anyone, a failed dial most likely means the device is
+// offline; blaming the relays would evict every one of them.
+func recordRelayDial(h host.Host, id peer.ID, rtt time.Duration, err error) {
+	switch {
+	case err == nil:
+		coreproto.GlobalRelayHealth.RecordSuccess(id, rtt)
+	case len(h.Network().Peers()) == 0:
+		coreproto.GlobalRelayHealth.ForgiveFailures(id)
+	default:
+		coreproto.GlobalRelayHealth.RecordFailure(id)
+	}
 }
 
 // Checking local connection state is cheap; active probes on healthy mobile

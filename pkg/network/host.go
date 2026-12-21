@@ -242,6 +242,14 @@ func clientConnectionLimits() (lowWater, highWater int) {
 	return 6, 16
 }
 
+// disableUDPBlackHoleFilter turns off libp2p's UDP black-hole detector. It counts
+// dials that fail while the device is offline, and after ~100 of them refuses
+// nearly every public UDP dial. Every transport here is UDP, so there is nothing
+// to fall back to and the node would stay cut off long after the network returns.
+func disableUDPBlackHoleFilter() libp2p.Option {
+	return libp2p.UDPBlackHoleSuccessCounter(nil)
+}
+
 // NewNode creates a new libp2p host.
 func NewNode(ctx context.Context, cfg Config) (host.Host, error) {
 	if cfg.PrivateKey == nil {
@@ -318,6 +326,8 @@ func NewNode(ctx context.Context, cfg Config) (host.Host, error) {
 		libp2p.Transport(libp2pwebrtc.New),
 		// 5. Address Factory: filter out loopback & link-local, inject STUN-discovered public IP
 		libp2p.AddrsFactory(filterAddrsWithSTUN),
+		// 5.1 Keep dialing after long offline periods
+		disableUDPBlackHoleFilter(),
 	}
 
 	// 6. NAT Traversal configuration (Android-aware)

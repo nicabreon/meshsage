@@ -124,38 +124,7 @@ func DrainPendingDirectQueue(ctx context.Context, h host.Host, targetID peer.ID)
 	}
 	peerID := targetID.String()
 
-	if corestore.DB() != nil {
-		entries, err := corestore.LoadOutboxEntries(peerID)
-		if err == nil && len(entries) > 0 {
-			logger.Info().
-				Str("peerID", FormatPeerID(peerID)).
-				Int("count", len(entries)).
-				Msg("DrainPendingDirectQueue: retrying persisted SQLite outbox envelopes after reconnect")
-			for _, entry := range entries {
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(100 * time.Millisecond):
-				}
-				if err := transmitEnvelopeWithOptions(ctx, h, targetID, entry.Envelope, entry.MsgID, false); err != nil {
-					_ = corestore.IncrementOutboxAttempts(entry.ID)
-					logger.Warn().
-						Err(err).
-						Int64("outbox_id", entry.ID).
-						Str("peerID", FormatPeerID(peerID)).
-						Msg("DrainPendingDirectQueue: retry failed, keeping envelope in persistent outbox")
-				} else {
-					_ = corestore.DeleteOutboxEntry(entry.ID)
-					notifyOutboxDelivered(peerID, entry.MsgID)
-					logger.Info().
-						Int64("outbox_id", entry.ID).
-						Str("msgID", entry.MsgID).
-						Str("peerID", FormatPeerID(peerID)).
-						Msg("DrainPendingDirectQueue: persisted outbox envelope delivered")
-				}
-			}
-		}
-	}
+	drainPersistedOutbox(ctx, h, targetID)
 
 	pendingDirectMu.Lock()
 	list, ok := pendingDirectQueue[peerID]
@@ -215,33 +184,80 @@ func DrainAllPendingOutbox(ctx context.Context, h host.Host) {
 	}
 
 	logger.Info().Int("count", len(entries)).Msg("DrainAllPendingOutbox: flushing persisted outbox entries")
+	seen := make(map[string]struct{})
+	for _, entry := range entries {
+		if ctx.Err() != nil {
+			return
+		}
+		if _, done := seen[entry.PeerID]; done {
+			continue
+		}
+		seen[entry.PeerID] = struct{}{}
+		targetID, err := peer.Decode(entry.PeerID)
+		if err != nil {
+			_ = corestore.DeleteOutboxEntry(entry.ID)
+			delete(seen, entry.PeerID)
+			continue
+		}
+		drainPersistedOutbox(ctx, h, targetID)
+	}
+}
+
+// outboxDrainLocks holds one single-slot semaphore per target peer.
+var outboxDrainLocks sync.Map // peerID → chan struct{}
+
+// drainPersistedOutbox retries the SQLite outbox of one peer in FIFO order.
+// Drains for the same peer are serialized: several relays usually connect
+// within seconds and each triggers a drain, which used to send every queued
+// envelope once per relay. Rows are loaded only after the lock is held, so a
+// waiting drain sees just what the previous one could not deliver.
+func drainPersistedOutbox(ctx context.Context, h host.Host, targetID peer.ID) {
+	peerID := targetID.String()
+	if corestore.DB() == nil {
+		return
+	}
+	if queued, err := corestore.LoadOutboxEntries(peerID); err != nil || len(queued) == 0 {
+		return
+	}
+	v, _ := outboxDrainLocks.LoadOrStore(peerID, make(chan struct{}, 1))
+	lock := v.(chan struct{})
+	select {
+	case lock <- struct{}{}:
+	case <-ctx.Done():
+		return
+	}
+	defer func() { <-lock }()
+
+	entries, err := corestore.LoadOutboxEntries(peerID)
+	if err != nil || len(entries) == 0 {
+		return
+	}
+	logger.Info().
+		Str("peerID", FormatPeerID(peerID)).
+		Int("count", len(entries)).
+		Msg("Outbox drain: retrying persisted envelopes")
 	for _, entry := range entries {
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(100 * time.Millisecond):
 		}
-		targetID, err := peer.Decode(entry.PeerID)
-		if err != nil {
-			_ = corestore.DeleteOutboxEntry(entry.ID)
-			continue
-		}
 		if err := transmitEnvelopeWithOptions(ctx, h, targetID, entry.Envelope, entry.MsgID, false); err != nil {
 			_ = corestore.IncrementOutboxAttempts(entry.ID)
 			logger.Warn().
 				Err(err).
 				Int64("outbox_id", entry.ID).
-				Str("peerID", FormatPeerID(entry.PeerID)).
-				Msg("DrainAllPendingOutbox: retry failed, keeping envelope queued")
-		} else {
-			_ = corestore.DeleteOutboxEntry(entry.ID)
-			notifyOutboxDelivered(entry.PeerID, entry.MsgID)
-			logger.Info().
-				Int64("outbox_id", entry.ID).
-				Str("msgID", entry.MsgID).
-				Str("peerID", FormatPeerID(entry.PeerID)).
-				Msg("DrainAllPendingOutbox: persisted outbox envelope delivered")
+				Str("peerID", FormatPeerID(peerID)).
+				Msg("Outbox drain: retry failed, keeping envelope queued")
+			continue
 		}
+		_ = corestore.DeleteOutboxEntry(entry.ID)
+		notifyOutboxDelivered(peerID, entry.MsgID)
+		logger.Info().
+			Int64("outbox_id", entry.ID).
+			Str("msgID", entry.MsgID).
+			Str("peerID", FormatPeerID(peerID)).
+			Msg("Outbox drain: persisted envelope delivered")
 	}
 }
 
@@ -613,7 +629,10 @@ func sendSecureEnvelope(ctx context.Context, h host.Host, priv crypto.PrivKey, t
 	if err != nil {
 		return err
 	}
-	return transmitEnvelopeWithOptions(ctx, h, targetID, finalWireEnvelope, env.ID, true)
+	// Call signaling is only meaningful while the caller is waiting. Persisting
+	// it in the outbox would ring the callee up to a week after the caller was
+	// already told the peer is unreachable, so fail it instead of queueing.
+	return transmitEnvelopeWithOptions(ctx, h, targetID, finalWireEnvelope, env.ID, !isCallSignal(env.Content))
 }
 
 // getRelayRTT returns the minimum stream dial RTT to any currently connected dedicated relay.

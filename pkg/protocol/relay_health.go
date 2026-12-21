@@ -99,6 +99,17 @@ func (t *RelayHealthTracker) RecordFailure(id peer.ID) {
 	}
 }
 
+// ForgiveFailures clears the failure streak and cooldown of a relay without
+// counting a success, for failures that say nothing about the relay itself.
+func (t *RelayHealthTracker) ForgiveFailures(id peer.ID) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if s, ok := t.stats[id]; ok {
+		s.ConsecutiveFailures = 0
+		s.CooldownUntil = time.Time{}
+	}
+}
+
 // IsCoolingDown reports whether a relay is temporarily demoted due to consecutive failures.
 func (t *RelayHealthTracker) IsCoolingDown(id peer.ID) bool {
 	t.mu.RLock()

@@ -586,6 +586,9 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 					go coreproto.WakeMailboxSync(globalCtx, host, remoteID, priv)
 					go coreproto.DrainAllPendingOutbox(globalCtx, host)
 
+					// We are connected to it right now, so any eviction is obsolete.
+					corenet.UnmarkRelayEvicted(remoteID)
+					coreproto.GlobalRelayHealth.ForgiveFailures(remoteID)
 					if pinfo := host.Peerstore().PeerInfo(remoteID); len(pinfo.Addrs) > 0 {
 						addLearnedBootstrapRelay(pinfo)
 					}
@@ -1108,12 +1111,12 @@ func reconnectDefaultSeeds(ctx context.Context, h host.Host, seeds []peer.AddrIn
 				defer cancel()
 				logger.Info().Str("peer", info.ID.String()).Msg("Attempting to reconnect to seed peer")
 				startDial := time.Now()
-				if err := h.Connect(dialCtx, info); err != nil {
-					coreproto.GlobalRelayHealth.RecordFailure(info.ID)
+				err := h.Connect(dialCtx, info)
+				recordRelayDial(h, info.ID, time.Since(startDial), err)
+				if err != nil {
 					logger.Warn().Err(err).Str("peer", info.ID.String()).Msg("Failed to reconnect to seed peer")
 					return err
 				}
-				coreproto.GlobalRelayHealth.RecordSuccess(info.ID, time.Since(startDial))
 				logger.Info().Str("peer", info.ID.String()).Msg("Successfully reconnected to seed peer")
 				return nil
 			},
@@ -1126,12 +1129,9 @@ func reconnectDefaultSeeds(ctx context.Context, h host.Host, seeds []peer.AddrIn
 			dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			defer cancel()
 			startDial := time.Now()
-			if err := h.Connect(dialCtx, info); err != nil {
-				coreproto.GlobalRelayHealth.RecordFailure(info.ID)
-				return err
-			}
-			coreproto.GlobalRelayHealth.RecordSuccess(info.ID, time.Since(startDial))
-			return nil
+			err := h.Connect(dialCtx, info)
+			recordRelayDial(h, info.ID, time.Since(startDial), err)
+			return err
 		},
 	)
 }
