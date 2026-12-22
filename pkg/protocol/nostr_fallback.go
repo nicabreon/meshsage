@@ -63,10 +63,16 @@ var (
 
 // DefaultNostrFallbackRelays is a small starter pool of open community relays
 // used ONLY as Tier 3 emergency fallback when 0 Meshsage relays are reachable.
+// Public relays come and go, so the pool is larger than the publish fan-out:
+// a publish stops after MaxNostrFanout relays accepted the event. All of these
+// accepted and served back kind-1059 events in a live check (2026-12-22).
 var DefaultNostrFallbackRelays = []string{
-	"wss://relay.damus.io",
-	"wss://nos.lol",
 	"wss://relay.primal.net",
+	"wss://nostr.mom",
+	"wss://offchain.pub",
+	"wss://nos.lol",
+	"wss://relay.damus.io",
+	"wss://relay.snort.social",
 }
 
 // NostrEvent follows NIP-01 canonical JSON event format.
@@ -460,7 +466,7 @@ func (c *NostrFallbackClient) PublishEmergency(
 	successes := 0
 	attempted := 0
 	for _, relayURL := range relays {
-		if successes >= MaxNostrFanout || attempted >= MaxNostrFanout {
+		if successes >= MaxNostrFanout {
 			break
 		}
 		if ctx.Err() != nil {
@@ -514,26 +520,41 @@ func (c *NostrFallbackClient) publishOne(ctx context.Context, relayURL string, e
 		return err
 	}
 
-	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	var resp []json.RawMessage
-	if err := conn.ReadJSON(&resp); err != nil {
-		return err
+	// Relays may send AUTH challenges or NOTICEs before the OK for our event.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_ = conn.SetReadDeadline(deadline)
+		var resp []json.RawMessage
+		if err := conn.ReadJSON(&resp); err != nil {
+			return err
+		}
+		if len(resp) < 1 {
+			continue
+		}
+		var msgType string
+		if err := json.Unmarshal(resp[0], &msgType); err != nil {
+			return err
+		}
+		if msgType != "OK" {
+			continue
+		}
+		if len(resp) < 3 {
+			return fmt.Errorf("malformed relay response")
+		}
+		var id string
+		if json.Unmarshal(resp[1], &id) == nil && id != ev.ID {
+			continue
+		}
+		var accepted bool
+		if err := json.Unmarshal(resp[2], &accepted); err != nil || !accepted {
+			var reason string
+			if len(resp) > 3 {
+				_ = json.Unmarshal(resp[3], &reason)
+			}
+			return fmt.Errorf("relay rejected event: %s", reason)
+		}
+		return nil
 	}
-	if len(resp) < 3 {
-		return fmt.Errorf("malformed relay response")
-	}
-	var msgType string
-	if err := json.Unmarshal(resp[0], &msgType); err != nil {
-		return err
-	}
-	if msgType != "OK" {
-		return fmt.Errorf("relay returned %s instead of OK", msgType)
-	}
-	var accepted bool
-	if err := json.Unmarshal(resp[2], &accepted); err != nil || !accepted {
-		return fmt.Errorf("relay rejected event")
-	}
-	return nil
 }
 
 // --- Standard BIP-340 Schnorr Signatures over secp256k1 (NIP-01 compliant) ---

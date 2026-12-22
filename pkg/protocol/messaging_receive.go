@@ -586,8 +586,12 @@ func handleIncomingPayload(ctx context.Context, h host.Host, senderID peer.ID, e
 			DisplayName string `json:"display_name"`
 			AvatarCID   string `json:"avatar_cid"`
 			AvatarKey   string `json:"avatar_key"`
+			NostrPub    string `json:"nostr_pub"`
 		}
 		if err := json.Unmarshal([]byte(env.Content), &payload); err == nil {
+			if corestore.ValidNostrPub(payload.NostrPub) {
+				_ = corestore.SaveContactNostrPub(senderID.String(), payload.NostrPub)
+			}
 			_, _, _, path, _ := corestore.GetPeerProfile(senderID.String())
 			// Gate on the publish timestamp so delayed mailbox delivery of an
 			// older profile update cannot clobber a newer one.

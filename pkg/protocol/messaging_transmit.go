@@ -1027,6 +1027,7 @@ func transmitEnvelopeWithOptions(ctx context.Context, h host.Host, target peer.I
 				Msg("transmitEnvelope: Offline mailbox unavailable — envelope persisted to local SQLite outbox")
 		}
 		if persistedOutbox {
+			KickNostrFallback()
 			return fmt.Errorf("%w: %v", ErrMessageQueued, err)
 		}
 		return err

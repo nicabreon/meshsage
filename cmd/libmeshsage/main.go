@@ -452,6 +452,15 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 		coreproto.StartGlobalMailboxSyncManager(globalCtx, host, priv)
 	}()
 
+	// Emergency public backup (Nostr): only acts while the setting is on.
+	if isClientOnly {
+		if errNostr := coreproto.InitNostrIdentity(priv); errNostr != nil {
+			logger.Warn().Err(errNostr).Msg("Nostr backup identity unavailable")
+		} else {
+			coreproto.StartNostrFallback(globalCtx, host, nil)
+		}
+	}
+
 	// Synchronize virtual time with seed relays on startup
 	var seedIDs []peer.ID
 	for _, r := range staticRelays {

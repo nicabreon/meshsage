@@ -315,7 +315,14 @@ func InitDatabase(dbPath string) error {
 		expires_at DATETIME NOT NULL,
 		UNIQUE(peer_id, envelope_hash)
 	);
-	CREATE INDEX IF NOT EXISTS idx_pending_outbox_peer_expires ON pending_outbox(peer_id, expires_at);`
+	CREATE INDEX IF NOT EXISTS idx_pending_outbox_peer_expires ON pending_outbox(peer_id, expires_at);
+
+	-- 16. Contacts' Nostr routing keys for the emergency public backup path
+	CREATE TABLE IF NOT EXISTS contact_nostr_keys (
+		peer_id TEXT PRIMARY KEY,
+		nostr_pub TEXT NOT NULL,
+		updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+	);`
 
 	_, err = DB.Exec(query)
 	if err != nil {

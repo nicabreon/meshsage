@@ -233,6 +233,9 @@ func runDHTRendezvous(ctx context.Context, h host.Host) bool {
 	return advertiseErr == nil && attemptCtx.Err() == nil
 }
 
+// ConnectedInfrastructurePeers counts connected Meshsage relay/infra peers.
+func ConnectedInfrastructurePeers(h host.Host) int { return connectedInfrastructurePeers(h) }
+
 func connectedInfrastructurePeers(h host.Host) int {
 	if h == nil {
 		return 0

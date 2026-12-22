@@ -707,8 +707,8 @@ func triggerAvatarDownload(peerID, avatarCID, avatarKey string, download func(co
 func SendProfileKeyShare(ctx context.Context, h host.Host, targetID peer.ID) error {
 	profile := snapshotLocalProfile()
 
-	if profile.avatarKey == "" {
-		return nil // No key to share
+	if profile.avatarKey == "" && LocalNostrPub() == "" {
+		return nil // Nothing to share
 	}
 
 	privKey := h.Peerstore().PrivKey(h.ID())
@@ -730,6 +730,9 @@ type profileUpdatePayload struct {
 	DisplayName string `json:"display_name"`
 	AvatarCID   string `json:"avatar_cid"`
 	AvatarKey   string `json:"avatar_key"`
+	// NostrPub lets contacts reach us over the emergency public backup.
+	// Older peers ignore the unknown field.
+	NostrPub string `json:"nostr_pub,omitempty"`
 }
 
 type localProfileSnapshot struct {
@@ -754,6 +757,7 @@ func newProfileUpdateEnvelope(id string, timestamp int64, displayName, avatarCID
 		DisplayName: displayName,
 		AvatarCID:   avatarCID,
 		AvatarKey:   avatarKey,
+		NostrPub:    LocalNostrPub(),
 	})
 	if err != nil {
 		return MessageEnvelope{}, err

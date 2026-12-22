@@ -272,6 +272,9 @@ func ImportContactCard(h host.Host, uri string) (*ContactCard, error) {
 
 	if corestore.DB() != nil {
 		_ = corestore.EnsurePeerProfileRow(card.PeerID)
+		if corestore.ValidNostrPub(card.NostrPub) {
+			_ = corestore.SaveContactNostrPub(card.PeerID, card.NostrPub)
+		}
 		if card.PreKey != nil {
 			_ = corestore.SavePreKeyOwnerPublicKey(card.PeerID, card.PubKeyB64)
 			_ = corestore.SavePreKey(card.PeerID, card.PreKey.KeyID, card.PreKey.PublicKey, "", card.PreKey.Signature)
