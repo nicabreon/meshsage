@@ -86,3 +86,10 @@ func TestDHTRelayListDisabledWithoutPublisherKey(t *testing.T) {
 	require.Nil(t, initSeedResolver("", t.TempDir()))
 	maybeResolveDynamicSeeds(context.Background(), 0, func() { t.Fatal("lookup without publisher key") })
 }
+
+// The embedded publisher key must be a valid Ed25519 public key, or the DHT
+// relay-list lookup silently stays off in release builds.
+func TestEmbeddedPublisherKeyIsValid(t *testing.T) {
+	resetSeedResolver(t)
+	require.NotNil(t, initSeedResolver(BootstrapPublisherKey, t.TempDir()))
+}

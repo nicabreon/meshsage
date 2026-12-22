@@ -57,7 +57,7 @@ var (
 // BootstrapPublisherKey is the hex Ed25519 public key that signs the relay
 // list published on the BitTorrent DHT (see cmd/seed-publisher). Empty
 // disables the DHT relay-list lookup.
-var BootstrapPublisherKey = ""
+var BootstrapPublisherKey = "302ce694ac482260440b0e7fab0d4e33ba81f3ba7bd237618c96f6f6ead26c62"
 
 var DefaultSeeds = []string{
 	"/ip4/103.127.138.103/udp/4004/quic-v1/p2p/12D3KooWFZTmWWGaeNFY7ro95DtiSoV5txAqv6iZCERy6vLWTA95",
