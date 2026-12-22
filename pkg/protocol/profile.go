@@ -735,6 +735,10 @@ type profileUpdatePayload struct {
 	// RatchetVersion announces the highest Double Ratchet version we speak.
 	// Absent (older peers) means the legacy version 1.
 	RatchetVersion int `json:"dr,omitempty"`
+	// Addrs are our direct (LAN and public) addresses, shared only with
+	// contacts and only inside E2EE, so a contact on the same network can
+	// connect without a server.
+	Addrs []string `json:"addrs,omitempty"`
 }
 
 type localProfileSnapshot struct {
@@ -761,6 +765,7 @@ func newProfileUpdateEnvelope(id string, timestamp int64, displayName, avatarCID
 		AvatarKey:      avatarKey,
 		NostrPub:       LocalNostrPub(),
 		RatchetVersion: LocalRatchetVersion,
+		Addrs:          localDirectAddrStrings(),
 	})
 	if err != nil {
 		return MessageEnvelope{}, err

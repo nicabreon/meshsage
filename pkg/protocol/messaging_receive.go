@@ -610,15 +610,20 @@ func handleIncomingPayload(ctx context.Context, h host.Host, senderID peer.ID, e
 	case MsgTypeProfileUpdate:
 		logger.Info().Str("peerID", senderID.String()).Msg("Received E2EE profile update from peer")
 		var payload struct {
-			DisplayName string `json:"display_name"`
-			AvatarCID   string `json:"avatar_cid"`
-			AvatarKey   string `json:"avatar_key"`
-			NostrPub    string `json:"nostr_pub"`
-			DR          int    `json:"dr"`
+			DisplayName string   `json:"display_name"`
+			AvatarCID   string   `json:"avatar_cid"`
+			AvatarKey   string   `json:"avatar_key"`
+			NostrPub    string   `json:"nostr_pub"`
+			DR          int      `json:"dr"`
+			Addrs       []string `json:"addrs"`
 		}
 		if err := json.Unmarshal([]byte(env.Content), &payload); err == nil {
 			if corestore.ValidNostrPub(payload.NostrPub) {
 				_ = corestore.SaveContactNostrPub(senderID.String(), payload.NostrPub)
+			}
+			if len(payload.Addrs) > 0 {
+				addrs, ts := payload.Addrs, env.Timestamp
+				emitReceivedEffect(ctx, func() { noteContactDirectAddrs(h, senderID, addrs, ts) })
 			}
 			if payload.DR > 0 {
 				// Runs after the envelope is durably committed, so the

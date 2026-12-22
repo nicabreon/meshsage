@@ -440,6 +440,7 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 	}
 
 	coreproto.SetupMessaging(host)
+	startDirectPath(globalCtx, host)
 	coreproto.SetupMailbox(host, isClientOnly)
 	coreproto.SetupPreKeyService(host)
 	if _, errPreKey := coreproto.EnsureLocalPreKeyStock(host.ID(), priv, coreproto.DefaultMinLocalPreKeys); errPreKey != nil {

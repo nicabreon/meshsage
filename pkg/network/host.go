@@ -622,6 +622,7 @@ func filterAddrsWithSTUN(addrs []multiaddr.Multiaddr) []multiaddr.Multiaddr {
 	// Unlike the old stunInjected bool, this allows *each* LAN transport (quic-v1, webrtc-direct, etc.)
 	// to get its own corresponding public IP entry.
 	injectedPublicAddrs := make(map[string]struct{})
+	hideLAN := hideLANFromIdentify()
 
 	for _, addr := range addrs {
 		addrStr := addr.String()
@@ -672,9 +673,16 @@ func filterAddrsWithSTUN(addrs []multiaddr.Multiaddr) []multiaddr.Multiaddr {
 			continue
 		}
 
-		// Pertahankan semua yang lain: LAN (10.x, 172.16-31.x, 192.168.x), publik, dll.
-		logger.Debug().Str("addr", addrStr).Msg("AddrsFactory: advertising address")
-		filtered = append(filtered, addr)
+		// LAN addresses reveal the local network to every peer that runs
+		// identify (relays included). Clients share them only with contacts,
+		// inside E2EE (see LocalDirectAddrs). mDNS needs them advertised.
+		if hideLAN && isPrivateIP(ip) {
+			logger.Debug().Str("addr", addrStr).Msg("AddrsFactory: LAN address kept private (shared with contacts only)")
+		} else {
+			// Pertahankan semua yang lain: LAN (10.x, 172.16-31.x, 192.168.x), publik, dll.
+			logger.Debug().Str("addr", addrStr).Msg("AddrsFactory: advertising address")
+			filtered = append(filtered, addr)
+		}
 
 		// Untuk setiap alamat LAN, tambahkan pasangan public IP via STUN sebagai extra address.
 		// Tidak menggunakan flag boolean agar quic-v1 DAN webrtc-direct keduanya mendapat public IP.
@@ -704,6 +712,12 @@ func filterAddrsWithSTUN(addrs []multiaddr.Multiaddr) []multiaddr.Multiaddr {
 	}
 	return filtered
 
+}
+
+// hideLANFromIdentify reports whether LAN addresses stay out of the
+// addresses announced to every peer: client nodes without mDNS.
+func hideLANFromIdentify() bool {
+	return IsClientOnly() && !IsDedicated && !IsMDNSEnabled()
 }
 
 // replaceIP menggantikan komponen IP dalam multiaddr dengan ip baru.

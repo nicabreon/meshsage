@@ -352,6 +352,15 @@ func InitDatabase(dbPath string) error {
 	)`); err != nil {
 		return fmt.Errorf("failed to create peer_capabilities: %w", err)
 	}
+	if _, err := DB.Exec(`CREATE TABLE IF NOT EXISTS contact_direct_addrs (
+		peer_id TEXT PRIMARY KEY,
+		addrs TEXT NOT NULL DEFAULT '',
+		announced_at INTEGER NOT NULL DEFAULT 0,
+		last_ok_addr TEXT NOT NULL DEFAULT '',
+		last_ok_at INTEGER NOT NULL DEFAULT 0
+	)`); err != nil {
+		return fmt.Errorf("failed to create contact_direct_addrs: %w", err)
+	}
 	if err := EnsureColumn("prekeys", "used_at", "DATETIME"); err != nil {
 		return err
 	}
