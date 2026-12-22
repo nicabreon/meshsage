@@ -54,6 +54,11 @@ var (
 	portMutex     sync.RWMutex
 )
 
+// BootstrapPublisherKey is the hex Ed25519 public key that signs the relay
+// list published on the BitTorrent DHT (see cmd/seed-publisher). Empty
+// disables the DHT relay-list lookup.
+var BootstrapPublisherKey = ""
+
 var DefaultSeeds = []string{
 	"/ip4/103.127.138.103/udp/4004/quic-v1/p2p/12D3KooWFZTmWWGaeNFY7ro95DtiSoV5txAqv6iZCERy6vLWTA95",
 }
@@ -668,10 +673,21 @@ func StartNode(dbPathStr, idPathStr *C.char, port C.int, isClientOnlyVal C.int, 
 	// Start periodic reconnection checks. ResumeNetwork and this loop share a
 	// single-flight coordinator so overlapping lifecycle wakeups never fight.
 	dataDir := filepath.Dir(dbPath)
+	if isClientOnly {
+		initSeedResolver(BootstrapPublisherKey, dataDir)
+	}
 	go func() {
 		defer logger.RecoverLoop("seedRecoveryLoop")
 
 		for {
+			// With no relay connected, look up the signed relay list on the
+			// DHT; new addresses trigger an immediate reconnect.
+			maybeResolveDynamicSeeds(globalCtx, corenet.ConnectedInfrastructurePeers(host), func() {
+				targets := buildBootstrapTargets(DefaultSeeds, dataDir, host.ID())
+				resumeCoordinator.Start(globalCtx, func(ctx context.Context) {
+					reconnectDefaultSeeds(ctx, host, targets, defaultResumeRetryDelays())
+				})
+			})
 			seedsInfo := buildBootstrapTargets(DefaultSeeds, dataDir, host.ID())
 			quorumMet := hasHealthyRelayQuorum(seedsInfo, func(id peer.ID) bool {
 				return peerHasConnections(host.Network(), id)

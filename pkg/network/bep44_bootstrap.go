@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/sha1"
 	"encoding/binary"
 	"fmt"
@@ -86,97 +85,17 @@ func VerifyBEP44Mutable(pub ed25519.PublicKey, salt []byte, seq int64, value, si
 	return ed25519.Verify(pub, toSign, sig)
 }
 
-// FetchBEP44Mutable performs a bounded, read-only BitTorrent Mainline DHT
-// KRPC `get` query (control plane only) for the mutable record owned by `pub`.
+// FetchBEP44Mutable looks up the newest signed mutable record owned by pub
+// on the BitTorrent Mainline DHT (read-only).
 func FetchBEP44Mutable(ctx context.Context, routers []string, pub ed25519.PublicKey, salt []byte) ([]byte, int64, error) {
 	if !IsPublicBackupEnabled() {
 		return nil, 0, ErrPublicBackupDisabled
 	}
-	target, err := ComputeBEP44Target(pub, salt)
+	item, err := GetBEP44Item(ctx, routers, pub, salt)
 	if err != nil {
 		return nil, 0, err
 	}
-	if len(routers) == 0 {
-		routers = DefaultMainlineDHTRouters
-	}
-
-	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
-	if err != nil {
-		return nil, 0, err
-	}
-	defer conn.Close()
-
-	var selfID [20]byte
-	_, _ = rand.Read(selfID[:])
-
-	deadline := time.Now().Add(5 * time.Second)
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		deadline = d
-	}
-	_ = conn.SetDeadline(deadline)
-
-	queried := make(map[string]bool)
-	queue := make([]string, 0, len(routers)+16)
-	queue = append(queue, routers...)
-
-	const maxHops = 16
-	hops := 0
-	var bestVal []byte
-	var bestSeq int64 = -1
-	buf := make([]byte, 2048)
-
-	for len(queue) > 0 && hops < maxHops && ctx.Err() == nil && time.Now().Before(deadline) {
-		addrStr := queue[0]
-		queue = queue[1:]
-		if queried[addrStr] {
-			continue
-		}
-		queried[addrStr] = true
-
-		udpAddr, err := net.ResolveUDPAddr("udp4", addrStr)
-		if err != nil {
-			continue
-		}
-		hops++
-
-		txID := []byte{byte(hops), byte(hops >> 8)}
-		req := encodeKRPCGet(txID, selfID[:], target[:])
-		if _, err := conn.WriteToUDP(req, udpAddr); err != nil {
-			continue
-		}
-
-		// Read one bounded response per hop (up to 700ms per node).
-		hopDeadline := time.Now().Add(700 * time.Millisecond)
-		if hopDeadline.After(deadline) {
-			hopDeadline = deadline
-		}
-		_ = conn.SetReadDeadline(hopDeadline)
-		n, _, err := conn.ReadFromUDP(buf)
-		if err != nil || n == 0 {
-			continue
-		}
-
-		val, seq, sig, kBytes, nodes, ok := decodeKRPCGetResponse(buf[:n])
-		if !ok {
-			continue
-		}
-		if len(val) > 0 && len(val) <= MaxBEP44PayloadBytes && bytes.Equal(kBytes, pub) {
-			if VerifyBEP44Mutable(pub, salt, seq, val, sig) && seq > bestSeq {
-				bestSeq = seq
-				bestVal = append([]byte(nil), val...)
-			}
-		}
-		for _, nodeAddr := range nodes {
-			if !queried[nodeAddr] && len(queue) < 32 {
-				queue = append(queue, nodeAddr)
-			}
-		}
-	}
-
-	if bestVal == nil {
-		return nil, 0, fmt.Errorf("BEP-44 record not found on Mainline DHT")
-	}
-	return bestVal, bestSeq, nil
+	return item.Value, item.Seq, nil
 }
 
 // BootstrapFallbackResolver coordinates read-only fallback seed discovery via
@@ -200,6 +119,13 @@ type BootstrapFallbackResolver struct {
 	nowFn     func() time.Time
 	dnsLookup func(ctx context.Context, host string) ([]string, error)
 	bep44Get  func(ctx context.Context, routers []string, pub ed25519.PublicKey, salt []byte) ([]byte, int64, error)
+}
+
+// SetBEP44Fetcher replaces the DHT lookup (tests, alternative transports).
+func (r *BootstrapFallbackResolver) SetBEP44Fetcher(f func(ctx context.Context, routers []string, pub ed25519.PublicKey, salt []byte) ([]byte, int64, error)) {
+	r.mu.Lock()
+	r.bep44Get = f
+	r.mu.Unlock()
 }
 
 // NewBootstrapFallbackResolver constructs a compliant fallback resolver.
