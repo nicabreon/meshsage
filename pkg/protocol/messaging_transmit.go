@@ -552,7 +552,7 @@ func prepareSecureEnvelopeOnce(ctx context.Context, h host.Host, priv crypto.Pri
 	}
 
 	ePubB64 := base64.StdEncoding.EncodeToString(ePub)
-	version := handshakeRatchetVersion(targetID.String())
+	version := x3dhRatchetVersion(targetID.String(), keyID)
 
 	var localRatchetPriv, localRatchetPub, initRootKey, initSendChainKey []byte
 	if version >= corecrypto.RatchetV2 {

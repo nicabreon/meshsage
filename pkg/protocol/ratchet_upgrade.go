@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"strings"
 	"sync"
@@ -53,6 +54,34 @@ func skipSessionReuse(force bool, stored corestore.StoredSession, target peer.ID
 // isX3DHEnvelope reports whether a wire envelope is a handshake of any version.
 func isX3DHEnvelope(envelope string) bool {
 	return strings.HasPrefix(envelope, "X3DH:") || strings.HasPrefix(envelope, x3dhV2Prefix)
+}
+
+// preKeyV2Prefix marks pre-keys of an owner that speaks ratchet v2, so the
+// very first handshake can already be v2 (no v1 session followed by an
+// upgrade). Pre-key IDs are opaque to relays and older clients, which keep
+// storing and serving them unchanged. The ID is not signed, but altering it
+// already breaks the handshake (the owner cannot find the key), so a relay
+// gains nothing it could not do by dropping the message.
+const preKeyV2Prefix = "dr2-"
+
+func newPreKeyID(pub []byte) string {
+	id := fmt.Sprintf("%x", sha256.Sum256(pub))[:12]
+	if LocalRatchetVersion >= corecrypto.RatchetV2 {
+		id = preKeyV2Prefix + id
+	}
+	return id
+}
+
+// x3dhRatchetVersion is the version for a handshake that uses pre-key
+// keyID: v2 when the peer announced it or the pre-key advertises it.
+func x3dhRatchetVersion(target, keyID string) int {
+	if v := handshakeRatchetVersion(target); v >= corecrypto.RatchetV2 {
+		return v
+	}
+	if LocalRatchetVersion >= corecrypto.RatchetV2 && strings.HasPrefix(keyID, preKeyV2Prefix) {
+		return corecrypto.RatchetV2
+	}
+	return corecrypto.RatchetV1
 }
 
 // handshakeRatchetVersion is the version a new handshake with target uses:

@@ -2160,6 +2160,14 @@ func GetPeerConnInfo(peerIDStr *C.char) (ret *C.char) {
 		Type      string `json:"type"` // "direct_quic", "direct_webrtc", "relay", "offline"
 		RelayVia  string `json:"relay_via,omitempty"`
 		IPAddress string `json:"ip_address,omitempty"`
+		// LAN is true when the direct connection uses a local-network address.
+		LAN bool `json:"lan,omitempty"`
+		// Encryption is the Double Ratchet session state: "v2", "v1" or "none".
+		Encryption string `json:"encryption,omitempty"`
+		// LastDirectAt (unix seconds) and LastDirectLAN describe the most
+		// recent direct connection, kept even while currently on a relay.
+		LastDirectAt  int64 `json:"last_direct_at,omitempty"`
+		LastDirectLAN bool  `json:"last_direct_lan,omitempty"`
 	}
 
 	peerIDRaw := C.GoString(peerIDStr)
@@ -2173,21 +2181,29 @@ func GetPeerConnInfo(peerIDStr *C.char) (ret *C.char) {
 		b, _ := json.Marshal(PeerConnInfoResult{Type: "offline"})
 		return C.CString(string(b))
 	}
+	finish := func(r PeerConnInfoResult) *C.char {
+		sec := coreproto.PeerSecurityInfo(peerIDRaw)
+		r.Encryption = sec.Encryption
+		r.LastDirectAt, r.LastDirectLAN = sec.LastDirectAt, sec.LastDirectLAN
+		if r.Type == "direct_quic" || r.Type == "direct_webrtc" {
+			r.LAN = coreproto.IsLANAddress(r.IPAddress)
+		}
+		b, _ := json.Marshal(r)
+		return C.CString(string(b))
+	}
 
 	conns := globalHost.Network().ConnsToPeer(peerID)
 	if len(conns) == 0 {
 		if act, found := coreproto.GetPeerActivity(peerIDRaw); found && time.Since(act.LastSeen) < 5*time.Second {
 			// Note: We don't store IP in PeerActivityInfo yet, so it won't be in the fallback cache.
 			// But that's okay, it will show up when connection is active.
-			b, _ := json.Marshal(PeerConnInfoResult{
+			return finish(PeerConnInfoResult{
 				Type:     act.Type,
 				RelayVia: act.RelayVia,
 			})
-			return C.CString(string(b))
 		}
 
-		b, _ := json.Marshal(PeerConnInfoResult{Type: "offline"})
-		return C.CString(string(b))
+		return finish(PeerConnInfoResult{Type: "offline"})
 	}
 
 	// Priority: direct_webrtc = direct_quic > relay
@@ -2238,8 +2254,7 @@ func GetPeerConnInfo(peerIDStr *C.char) (ret *C.char) {
 
 	coreproto.UpdatePeerActivity(peerIDRaw, result.Type, result.RelayVia)
 
-	b, _ := json.Marshal(result)
-	return C.CString(string(b))
+	return finish(result)
 }
 
 //export ConnectPeer

@@ -3,7 +3,6 @@ package protocol
 import (
 	"context"
 	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -129,6 +128,6 @@ func TestDirectP2PX3DHWithoutRelay(t *testing.T) {
 	alicePriv := alice.Peerstore().PrivKey(alice.ID())
 	env, err := PrepareSecureEnvelope(context.Background(), alice, alicePriv, bob.ID(), []byte(`{"id":"m1","content":"hello direct"}`))
 	require.NoError(t, err)
-	require.True(t, strings.HasPrefix(env, "X3DH:"), "expected X3DH envelope, got %q", env)
+	require.True(t, isX3DHEnvelope(env), "expected X3DH envelope, got %q", env)
 	require.Zero(t, relayFetchCalls.Load(), "direct connected target must satisfy X3DH pre-key fetch before touching relays")
 }

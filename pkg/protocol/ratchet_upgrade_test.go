@@ -24,6 +24,11 @@ type drTestPeers struct {
 
 func newDRTestPeers(t *testing.T) *drTestPeers {
 	t.Helper()
+	return newDRTestPeersWithKeyPrefix(t, "")
+}
+
+func newDRTestPeersWithKeyPrefix(t *testing.T, keyPrefix string) *drTestPeers {
+	t.Helper()
 	require.NoError(t, store.InitDatabase(filepath.Join(t.TempDir(), "storage.db")))
 	t.Cleanup(func() {
 		if store.DB() != nil {
@@ -45,7 +50,7 @@ func newDRTestPeers(t *testing.T) *drTestPeers {
 			require.NoError(t, err)
 			sig, err := owner.Peerstore().PrivKey(owner.ID()).Sign(public)
 			require.NoError(t, err)
-			require.NoError(t, store.SavePreKey(owner.ID().String(), fmt.Sprintf("dr-%s-%d", owner.ID().String()[len(owner.ID().String())-6:], i),
+			require.NoError(t, store.SavePreKey(owner.ID().String(), keyPrefix+fmt.Sprintf("dr-%s-%d", owner.ID().String()[len(owner.ID().String())-6:], i),
 				base64.StdEncoding.EncodeToString(public), base64.StdEncoding.EncodeToString(private), base64.StdEncoding.EncodeToString(sig)))
 		}
 		owner.SetStreamHandler(PreKeyProtocolID, func(s network.Stream) { handlePreKeyStreamWithHost(owner, s) })
@@ -173,4 +178,41 @@ func TestProfileUpdateAnnouncesRatchetVersion(t *testing.T) {
 	var payload map[string]any
 	require.NoError(t, json.Unmarshal([]byte(env.Content), &payload))
 	require.EqualValues(t, LocalRatchetVersion, payload["dr"])
+}
+
+func TestV2PreKeyMakesFirstHandshakeV2(t *testing.T) {
+	p := newDRTestPeersWithKeyPrefix(t, preKeyV2Prefix)
+	bg := context.Background()
+	// No capability announced yet: the pre-key ID alone selects v2.
+	require.Equal(t, 1, store.GetPeerRatchetVersion(p.bob.ID().String()))
+	require.True(t, p.deliver(t, p.alice, p.bob, p.wire(t, bg, p.alice, p.bob, "first-v2", "X3DH2:")))
+	require.Equal(t, 2, sessionVersion(t, p.alice.ID().String()))
+	require.Equal(t, 2, sessionVersion(t, p.bob.ID().String()))
+	require.False(t, needsRatchetUpgrade(p.bob.ID().String()), "no follow-up upgrade handshake")
+	w := p.wire(t, bg, p.bob, p.alice, "first-v2-reply", "DR:")
+	require.Equal(t, corecrypto.RatchetV2, drPayloadVersion(t, w))
+	require.True(t, p.deliver(t, p.bob, p.alice, w))
+}
+
+func TestNewPreKeyIDsAdvertiseV2(t *testing.T) {
+	id := newPreKeyID([]byte("some-public-key-bytes-0123456789"))
+	require.True(t, strings.HasPrefix(id, preKeyV2Prefix))
+	require.NoError(t, verifyPreKeyIDCharset(id))
+	require.Equal(t, corecrypto.RatchetV1, x3dhRatchetVersion("12D3KooWUnknownPeer", "abcdef012345"))
+	require.Equal(t, corecrypto.RatchetV2, x3dhRatchetVersion("12D3KooWUnknownPeer", id))
+}
+
+// verifyPreKeyIDCharset reuses verifyPreKey's ID rules (old clients and
+// relays apply the same ones), so a prefixed ID stays acceptable to them.
+func verifyPreKeyIDCharset(id string) error {
+	err := verifyPreKey(nil, OneTimeKey{KeyID: id})
+	if err != nil && !strings.Contains(err.Error(), "owner") {
+		return err
+	}
+	for _, c := range id {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return fmt.Errorf("invalid prekey ID char %q", c)
+		}
+	}
+	return nil
 }

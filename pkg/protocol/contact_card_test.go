@@ -69,5 +69,5 @@ func TestContactCardExportVerifyTamperAndOfflineX3DH(t *testing.T) {
 	alicePriv := alice.Peerstore().PrivKey(alice.ID())
 	env, err := PrepareSecureEnvelope(context.Background(), alice, alicePriv, bobID, []byte(`{"id":"c1","content":"hello from QR card"}`))
 	require.NoError(t, err)
-	require.True(t, strings.HasPrefix(env, "X3DH:"), "expected offline X3DH envelope from imported Contact Card, got %q", env)
+	require.True(t, isX3DHEnvelope(env), "expected offline X3DH envelope from imported Contact Card, got %q", env)
 }

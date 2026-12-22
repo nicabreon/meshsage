@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -530,7 +529,7 @@ func EnsureLocalPreKeyStock(localID peer.ID, privKey crypto.PrivKey, minCount in
 			return generated, err
 		}
 		sigB64 := base64.StdEncoding.EncodeToString(sig)
-		keyID := fmt.Sprintf("%x", sha256.Sum256(pub))[:12]
+		keyID := newPreKeyID(pub)
 
 		if err := corestore.SavePreKey(localID.String(), keyID, pubB64, privB64, sigB64); err != nil {
 			return generated, err
@@ -642,7 +641,7 @@ func checkAndRefillPreKeys(ctx context.Context, h host.Host, relayID peer.ID, pr
 			return false, err
 		}
 		sigB64 := base64.StdEncoding.EncodeToString(sig)
-		keyID := fmt.Sprintf("%x", sha256.Sum256(pub))[:12]
+		keyID := newPreKeyID(pub)
 
 		generatedKeys = append(generatedKeys, generatedPreKey{
 			keyID:   keyID,

@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"context"
+	"net"
 	"sync"
 	"time"
 
@@ -126,4 +127,40 @@ func AnnounceDirectAddrs(ctx context.Context, h host.Host, isContact func(peer.I
 			}
 		}(p)
 	}
+}
+
+// PeerSecurity summarises a contact's encryption and direct-path state for
+// the contact details screen.
+type PeerSecurity struct {
+	Encryption    string // "v2", "v1" or "none"
+	LastDirectAt  int64  // unix seconds, 0 if never
+	LastDirectLAN bool
+}
+
+// PeerSecurityInfo reports the session version and last direct connection.
+func PeerSecurityInfo(peerID string) PeerSecurity {
+	out := PeerSecurity{Encryption: "none"}
+	if s, err := corestore.LoadSessionState(peerID); err == nil && s.RootKey != "" {
+		out.Encryption = "v1"
+		if s.Version >= 2 {
+			out.Encryption = "v2"
+		}
+	}
+	if c, ok, err := corestore.GetContactDirectAddrs(peerID); err == nil && ok && c.LastOKAt > 0 {
+		out.LastDirectAt = c.LastOKAt
+		if a, err := multiaddr.NewMultiaddr(c.LastOKAddr); err == nil {
+			for _, p := range []int{multiaddr.P_IP4, multiaddr.P_IP6} {
+				if v, err := a.ValueForProtocol(p); err == nil {
+					out.LastDirectLAN = IsLANAddress(v)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// IsLANAddress reports whether ip is a private (local network) address.
+func IsLANAddress(ip string) bool {
+	parsed := net.ParseIP(ip)
+	return parsed != nil && (parsed.IsPrivate() || (parsed.To4() != nil && parsed[12] == 100 && parsed[13]&0xc0 == 64))
 }

@@ -52,3 +52,18 @@ func TestReceivedDirectAddrsAreValidatedAndCached(t *testing.T) {
 	require.Equal(t, "/ip4/192.168.1.33/udp/4001/quic-v1", c.LastOKAddr)
 	require.Equal(t, []peer.ID{p}, RecentDirectContacts())
 }
+
+func TestPeerSecurityInfoAndLANDetection(t *testing.T) {
+	require.NoError(t, store.InitDatabase(filepath.Join(t.TempDir(), "storage.db")))
+	t.Cleanup(func() { _ = store.DB().Close(); store.SetDB(nil) })
+	for ip, lan := range map[string]bool{"192.168.1.2": true, "10.0.0.1": true, "100.72.1.1": true, "172.20.0.1": true, "8.8.8.8": false, "100.200.1.1": false, "fd00::1": true, "2001:db8::1": false, "": false} {
+		require.Equal(t, lan, IsLANAddress(ip), ip)
+	}
+	require.Equal(t, PeerSecurity{Encryption: "none"}, PeerSecurityInfo("peerX"))
+	require.NoError(t, store.SaveNewSession(store.StoredSession{PeerID: "peerX", RootKey: "cm9vdA==", EpochID: "e1", Version: 2}))
+	require.NoError(t, store.MarkContactDirectOK("peerX", "/ip4/192.168.1.9/udp/4001/quic-v1"))
+	got := PeerSecurityInfo("peerX")
+	require.Equal(t, "v2", got.Encryption)
+	require.True(t, got.LastDirectLAN)
+	require.NotZero(t, got.LastDirectAt)
+}
