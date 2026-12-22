@@ -136,7 +136,7 @@ func ProcessSecureEnvelope(ctx context.Context, h host.Host, senderID peer.ID, e
 		for _, effect := range effects {
 			effect()
 		}
-		if strings.HasPrefix(envelope, "X3DH:") {
+		if isX3DHEnvelope(envelope) {
 			go sendHandshakeAck(ctx, h, senderID)
 		}
 		return true
@@ -160,6 +160,8 @@ func ProcessSecureEnvelope(ctx context.Context, h host.Host, senderID peer.ID, e
 		envType = "REQUEST_X3DH"
 	} else if strings.HasPrefix(envelope, "DR:") {
 		envType = "DR"
+	} else if strings.HasPrefix(envelope, x3dhV2Prefix) {
+		envType = "X3DH2"
 	} else if strings.HasPrefix(envelope, "X3DH:") {
 		envType = "X3DH"
 	}
@@ -171,6 +173,7 @@ func ProcessSecureEnvelope(ctx context.Context, h host.Host, senderID peer.ID, e
 	var keyID string
 	var initialSession *corecrypto.SessionState
 	var incomingEpoch string
+	var payloadAD []byte
 
 	if strings.HasPrefix(envelope, "RESET:") {
 		parts := strings.SplitN(envelope, ":", 3)
@@ -288,8 +291,9 @@ func ProcessSecureEnvelope(ctx context.Context, h host.Host, senderID peer.ID, e
 
 	if strings.HasPrefix(envelope, "DR:") {
 		return processRatchetEnvelope(ctx, h, senderID, envelope, envHash, deliverReceived)
-	} else if strings.HasPrefix(envelope, "X3DH:") {
+	} else if isX3DHEnvelope(envelope) {
 		// 2. Jalur Handshake X3DH (Lengkap)
+		v2 := strings.HasPrefix(envelope, x3dhV2Prefix)
 		logger.Info().Str("peerID", senderID.String()).Msg("Receiving new X3DH Handshake")
 		// Format baru: X3DH:keyID:ePub:senderRatchetPub:encryptedPayload
 		parts := strings.SplitN(envelope, ":", 5)
@@ -306,6 +310,9 @@ func ProcessSecureEnvelope(ctx context.Context, h host.Host, senderID peer.ID, e
 		if len(parts) == 5 {
 			senderRatchetPubB64 = parts[3]
 			encryptedPayloadB64 = parts[4]
+		} else if v2 {
+			logger.Error().Msg("ProcessSecureEnvelope: X3DH2 envelope without ratchet key")
+			return
 		} else {
 			encryptedPayloadB64 = parts[3]
 		}
@@ -376,6 +383,21 @@ func ProcessSecureEnvelope(ctx context.Context, h host.Host, senderID peer.ID, e
 			SendChainKey: resSend[32:], RecvChainKey: recvChainKey,
 			RemoteRatchetPubkey: senderRatchetPub, LocalRatchetPrivkey: localRatchetPriv, LocalRatchetPubkey: localRatchetPub,
 		}
+		if v2 {
+			// v2: start from the X3DH secret bound to both peers and this
+			// handshake; the payload's AD pins the version.
+			root0, err := corecrypto.X3DHRootV2(aesKey, senderID.String(), h.ID().String(), keyID, ePubB64)
+			if err != nil {
+				return false
+			}
+			st, err := corecrypto.NewV2ResponderSession(root0, privKeyBytes, senderRatchetPub)
+			if err != nil {
+				return false
+			}
+			st.RemoteIdentityKey = []byte(bobPreKeyPubB64)
+			initialSession = st
+			payloadAD = []byte(corecrypto.X3DHV2AD)
+		}
 
 	} else {
 		snippet := envelope
@@ -389,7 +411,7 @@ func ProcessSecureEnvelope(ctx context.Context, h host.Host, senderID peer.ID, e
 
 	// 3. Dekripsi Payload
 	encryptedPayload, _ := base64.StdEncoding.DecodeString(encryptedPayloadB64)
-	plaintextBytes, err := corecrypto.DecryptMessageRaw(aesKey, encryptedPayload)
+	plaintextBytes, err := corecrypto.DecryptMessageRawAD(aesKey, encryptedPayload, payloadAD)
 	if err != nil {
 		logger.Error().Str("peerID", senderID.String()).Err(err).Msg("E2EE X3DH decryption failed; retaining existing session")
 		pushDecryptionErrorToUI(h, senderID, "X3DH decryption failed: "+err.Error())
@@ -425,6 +447,10 @@ func ProcessSecureEnvelope(ctx context.Context, h host.Host, senderID peer.ID, e
 	if err := corestore.CommitReceivedEnvelope(commit); err != nil {
 		return false
 	}
+	if initialSession != nil && initialSession.EffectiveVersion() >= corecrypto.RatchetV2 {
+		// Only a v2-capable peer can send a v2 handshake.
+		_ = corestore.SavePeerRatchetVersion(senderID.String(), initialSession.EffectiveVersion())
+	}
 	logger.Info().Str("senderID", senderID.String()).Msg("ProcessSecureEnvelope: X3DH envelope decrypted successfully")
 	success = deliverReceived(env)
 	return
@@ -447,6 +473,7 @@ func receivedStoredSession(peerID, remoteIdentity string, state *corecrypto.Sess
 		RootKey: encode(state.RootKey), SendChainKey: encode(state.SendChainKey), RecvChainKey: encode(state.RecvChainKey),
 		RemoteRatchetPub: encode(state.RemoteRatchetPubkey), LocalRatchetPriv: encode(state.LocalRatchetPrivkey), LocalRatchetPub: encode(state.LocalRatchetPubkey),
 		N: state.N, M: state.M, PN: state.PN, OutboundMsgsSinceRatchet: state.OutboundMessagesSinceRatchet,
+		Version: state.EffectiveVersion(),
 	}
 }
 
@@ -587,10 +614,17 @@ func handleIncomingPayload(ctx context.Context, h host.Host, senderID peer.ID, e
 			AvatarCID   string `json:"avatar_cid"`
 			AvatarKey   string `json:"avatar_key"`
 			NostrPub    string `json:"nostr_pub"`
+			DR          int    `json:"dr"`
 		}
 		if err := json.Unmarshal([]byte(env.Content), &payload); err == nil {
 			if corestore.ValidNostrPub(payload.NostrPub) {
 				_ = corestore.SaveContactNostrPub(senderID.String(), payload.NostrPub)
+			}
+			if payload.DR > 0 {
+				// Runs after the envelope is durably committed, so the
+				// upgrade handshake cannot race this receive.
+				version := payload.DR
+				emitReceivedEffect(ctx, func() { notePeerRatchetVersion(h, senderID, version) })
 			}
 			_, _, _, path, _ := corestore.GetPeerProfile(senderID.String())
 			// Gate on the publish timestamp so delayed mailbox delivery of an

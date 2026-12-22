@@ -76,6 +76,12 @@ func DeriveSharedSecret(privateKey []byte, peerPublicKey []byte) ([]byte, error)
 
 // EncryptMessage encrypts a plaintext string using AES-GCM and a 32-byte key.
 func EncryptMessage(key []byte, plaintext string) (string, error) {
+	return EncryptMessageAD(key, plaintext, nil)
+}
+
+// EncryptMessageAD is EncryptMessage with associated data that is
+// authenticated but not encrypted (e.g. a ratchet header).
+func EncryptMessageAD(key []byte, plaintext string, ad []byte) (string, error) {
 	if len(plaintext) > MaxPlaintextSize {
 		return "", fmt.Errorf("plaintext exceeds maximum size")
 	}
@@ -106,12 +112,18 @@ func EncryptMessage(key []byte, plaintext string) (string, error) {
 	compressedPlaintext := b.Bytes()
 
 	// 2. Encrypt
-	ciphertext := aesGCM.Seal(nonce, nonce, compressedPlaintext, nil)
+	ciphertext := aesGCM.Seal(nonce, nonce, compressedPlaintext, ad)
 	return base64.StdEncoding.EncodeToString(ciphertext), nil
 }
 
 // DecryptMessage decrypts a base64 encoded string using AES-GCM and a 32-byte key.
 func DecryptMessage(key []byte, b64Ciphertext string) (string, error) {
+	return DecryptMessageAD(key, b64Ciphertext, nil)
+}
+
+// DecryptMessageAD is DecryptMessage for ciphertexts sealed with associated
+// data; a different ad fails authentication.
+func DecryptMessageAD(key []byte, b64Ciphertext string, ad []byte) (string, error) {
 	if len(b64Ciphertext) > base64.StdEncoding.EncodedLen(MaxCiphertextSize) {
 		return "", fmt.Errorf("ciphertext exceeds maximum size")
 	}
@@ -137,7 +149,7 @@ func DecryptMessage(key []byte, b64Ciphertext string) (string, error) {
 
 	nonce, ciphertext := ciphertext[:nonceSize], ciphertext[nonceSize:]
 	// 1. Decrypt
-	compressedPlaintext, err := aesGCM.Open(nil, nonce, ciphertext, nil)
+	compressedPlaintext, err := aesGCM.Open(nil, nonce, ciphertext, ad)
 	if err != nil {
 		return "", err
 	}
@@ -205,6 +217,11 @@ func RatchetStep(chainKey []byte) (messageKey []byte, nextChainKey []byte, err e
 
 // EncryptMessageRaw encrypts plaintext using AES-GCM and returns raw bytes
 func EncryptMessageRaw(key, plaintext []byte) ([]byte, error) {
+	return EncryptMessageRawAD(key, plaintext, nil)
+}
+
+// EncryptMessageRawAD is EncryptMessageRaw with associated data.
+func EncryptMessageRawAD(key, plaintext, ad []byte) ([]byte, error) {
 	if len(plaintext) > MaxPlaintextSize {
 		return nil, fmt.Errorf("plaintext exceeds maximum size")
 	}
@@ -223,11 +240,16 @@ func EncryptMessageRaw(key, plaintext []byte) ([]byte, error) {
 		return nil, err
 	}
 
-	return gcm.Seal(nonce, nonce, plaintext, nil), nil
+	return gcm.Seal(nonce, nonce, plaintext, ad), nil
 }
 
 // DecryptMessageRaw decrypts raw ciphertext using AES-GCM
 func DecryptMessageRaw(key, ciphertext []byte) ([]byte, error) {
+	return DecryptMessageRawAD(key, ciphertext, nil)
+}
+
+// DecryptMessageRawAD is DecryptMessageRaw with associated data.
+func DecryptMessageRawAD(key, ciphertext, ad []byte) ([]byte, error) {
 	if len(ciphertext) > MaxCiphertextSize {
 		return nil, fmt.Errorf("ciphertext exceeds maximum size")
 	}
@@ -247,7 +269,7 @@ func DecryptMessageRaw(key, ciphertext []byte) ([]byte, error) {
 	}
 
 	nonce, actualCiphertext := ciphertext[:nonceSize], ciphertext[nonceSize:]
-	plaintext, err := gcm.Open(nil, nonce, actualCiphertext, nil)
+	plaintext, err := gcm.Open(nil, nonce, actualCiphertext, ad)
 	if err != nil {
 		return nil, err
 	}

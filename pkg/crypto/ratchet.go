@@ -5,8 +5,6 @@ import (
 	"encoding/base64"
 	"fmt"
 	"math"
-	"strconv"
-	"strings"
 )
 
 // MaxSkippedKeys bounds the total work and memory required by one receive.
@@ -28,6 +26,7 @@ type SessionState struct {
 	M                            uint32 // Message counter for current receive chain
 	PN                           uint32 // Number of messages in previous send chain
 	OutboundMessagesSinceRatchet uint32 // Counter for proactive ratchet rotation
+	Version                      uint8  // Ratchet protocol version; 0 or 1 = legacy, 2 = Signal-style (see ratchet_v2.go)
 }
 
 // SkippedKey stores an out-of-order message key and its associated Ratchet Public Key.
@@ -54,8 +53,16 @@ func (s *SessionState) EncryptWithRatchet(plaintext string) (string, error) {
 	headerN := s.N
 	headerPN := s.PN
 
+	// Header: RatchetPub|PN|N (v2: "v2|" prefix, authenticated as AD)
+	header := fmt.Sprintf("%s|%d|%d", base64.StdEncoding.EncodeToString(s.LocalRatchetPubkey), headerPN, headerN)
+	var ad []byte
+	if s.EffectiveVersion() >= RatchetV2 {
+		header = v2PayloadPrefix + header
+		ad = []byte(v2HeaderAD + header)
+	}
+
 	// Encrypt using the derived message key
-	ciphertext, err := EncryptMessage(msgKey, plaintext)
+	ciphertext, err := EncryptMessageAD(msgKey, plaintext, ad)
 	if err != nil {
 		return "", err
 	}
@@ -64,9 +71,6 @@ func (s *SessionState) EncryptWithRatchet(plaintext string) (string, error) {
 	if s.OutboundMessagesSinceRatchet < 5 {
 		s.OutboundMessagesSinceRatchet++
 	}
-
-	// Header: RatchetPub|PN|N
-	header := fmt.Sprintf("%s|%d|%d", base64.StdEncoding.EncodeToString(s.LocalRatchetPubkey), headerPN, headerN)
 	return fmt.Sprintf("%s|%s", header, ciphertext), nil
 }
 
@@ -76,30 +80,18 @@ func (s *SessionState) DecryptWithRatchet(payload string) (string, []SkippedKey,
 	if s == nil {
 		return "", nil, fmt.Errorf("nil receive ratchet")
 	}
-	parts := strings.SplitN(payload, "|", 4)
-	if len(parts) != 4 {
-		return "", nil, fmt.Errorf("invalid ratchet message format (expected 4 parts)")
-	}
-
-	if len(parts[0]) != base64.StdEncoding.EncodedLen(32) {
-		return "", nil, fmt.Errorf("invalid ratchet public key length")
-	}
-	remoteRatchetPub, err := base64.StdEncoding.Strict().DecodeString(parts[0])
+	parsed, err := ParseRatchetPayload(payload)
 	if err != nil {
-		return "", nil, fmt.Errorf("invalid ratchet public key encoding: %w", err)
-	}
-	if err := ValidateX25519PublicKey(remoteRatchetPub); err != nil {
 		return "", nil, err
 	}
-	pn, err := strconv.ParseUint(parts[1], 10, 32)
-	if err != nil || strconv.FormatUint(pn, 10) != parts[1] {
-		return "", nil, fmt.Errorf("invalid previous ratchet counter")
+	// A session only accepts payloads of its own version: no downgrade of a
+	// v2 session to the unauthenticated v1 format, and no v2 header on v1.
+	if parsed.Version != s.EffectiveVersion() {
+		return "", nil, fmt.Errorf("ratchet version mismatch")
 	}
-	n, err := strconv.ParseUint(parts[2], 10, 32)
-	if err != nil || strconv.FormatUint(n, 10) != parts[2] || n == math.MaxUint32 {
-		return "", nil, fmt.Errorf("invalid or exhausted ratchet counter")
-	}
-	ciphertext := parts[3]
+	v2 := parsed.Version >= RatchetV2
+	remoteRatchetPub := parsed.RatchetPub
+	pn, n := uint64(parsed.PN), uint64(parsed.N)
 
 	newRatchet := !bytes.Equal(remoteRatchetPub, s.RemoteRatchetPubkey)
 	var gap uint64
@@ -159,12 +151,19 @@ func (s *SessionState) DecryptWithRatchet(payload string) (string, []SkippedKey,
 		if err != nil {
 			return "", nil, err
 		}
-		res, err := HKDFExpand(sharedSecret, "p2p-core-dh-ratchet", 64)
-		if err != nil {
-			return "", nil, err
+		if v2 {
+			next.RootKey, next.RecvChainKey, err = kdfRootV2(next.RootKey, sharedSecret)
+			if err != nil {
+				return "", nil, err
+			}
+		} else {
+			res, err := HKDFExpand(sharedSecret, "p2p-core-dh-ratchet", 64)
+			if err != nil {
+				return "", nil, err
+			}
+			next.RootKey = res[:32]
+			next.RecvChainKey = res[32:]
 		}
-		next.RootKey = res[:32]
-		next.RecvChainKey = res[32:]
 
 		newPriv, newPub, err := GenerateEphemeralKeypair()
 		if err != nil {
@@ -178,12 +177,19 @@ func (s *SessionState) DecryptWithRatchet(payload string) (string, []SkippedKey,
 		if err != nil {
 			return "", nil, err
 		}
-		resSend, err := HKDFExpand(sharedSecretSend, "p2p-core-dh-ratchet", 64)
-		if err != nil {
-			return "", nil, err
+		if v2 {
+			next.RootKey, next.SendChainKey, err = kdfRootV2(next.RootKey, sharedSecretSend)
+			if err != nil {
+				return "", nil, err
+			}
+		} else {
+			resSend, err := HKDFExpand(sharedSecretSend, "p2p-core-dh-ratchet", 64)
+			if err != nil {
+				return "", nil, err
+			}
+			next.RootKey = resSend[:32]
+			next.SendChainKey = resSend[32:]
 		}
-		next.RootKey = resSend[:32]
-		next.SendChainKey = resSend[32:]
 	}
 
 	// 2. Skip keys in current symmetric ratchet if n > s.M
@@ -199,7 +205,7 @@ func (s *SessionState) DecryptWithRatchet(payload string) (string, []SkippedKey,
 	next.RecvChainKey = nextChainKey
 	next.M++
 
-	plaintext, err := DecryptMessage(msgKey, ciphertext)
+	plaintext, err := parsed.Decrypt(msgKey)
 	if err != nil {
 		return "", nil, err
 	}

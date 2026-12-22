@@ -429,7 +429,8 @@ func prepareSecureEnvelopeOnce(ctx context.Context, h host.Host, priv crypto.Pri
 		sessionMu.Unlock()
 		return "", err
 	}
-	if err == nil && stored.RootKey != "" {
+	forceNew := forceNewSessionFrom(ctx)
+	if err == nil && stored.RootKey != "" && !skipSessionReuse(forceNew, stored, targetID) {
 		defer sessionMu.Unlock()
 		session, err := decodeStoredRatchet(stored)
 		if err != nil {
@@ -550,24 +551,42 @@ func prepareSecureEnvelopeOnce(ctx context.Context, h host.Host, priv crypto.Pri
 		return "", err
 	}
 
-	// Inisialisasi Double Ratchet: Generate ratchet keypair lokal
-	localRatchetPriv, localRatchetPub, err := corecrypto.GenerateEphemeralKeypair()
-	if err != nil {
-		return "", err
-	}
+	ePubB64 := base64.StdEncoding.EncodeToString(ePub)
+	version := handshakeRatchetVersion(targetID.String())
 
-	// Lakukan DH Send Step awal menggunakan localRatchetPriv dan pubKeyB64 (Pre-key Bob)
-	sharedSecret, err := corecrypto.DeriveSharedSecret(localRatchetPriv, peerPubKeyBytes)
-	if err != nil {
-		return "", err
-	}
-	res, err := corecrypto.HKDFExpand(sharedSecret, "p2p-core-dh-ratchet", 64)
-	if err != nil {
-		return "", err
-	}
+	var localRatchetPriv, localRatchetPub, initRootKey, initSendChainKey []byte
+	if version >= corecrypto.RatchetV2 {
+		// v2: the session starts from the X3DH secret, bound to both peers
+		// and this handshake, and the root key is chained from then on.
+		root0, err := corecrypto.X3DHRootV2(aesKey, h.ID().String(), targetID.String(), keyID, ePubB64)
+		if err != nil {
+			return "", err
+		}
+		st, err := corecrypto.NewV2InitiatorSession(root0, peerPubKeyBytes)
+		if err != nil {
+			return "", err
+		}
+		localRatchetPriv, localRatchetPub = st.LocalRatchetPrivkey, st.LocalRatchetPubkey
+		initRootKey, initSendChainKey = st.RootKey, st.SendChainKey
+	} else {
+		// Inisialisasi Double Ratchet: Generate ratchet keypair lokal
+		localRatchetPriv, localRatchetPub, err = corecrypto.GenerateEphemeralKeypair()
+		if err != nil {
+			return "", err
+		}
 
-	initRootKey := res[:32]
-	initSendChainKey := res[32:]
+		// Lakukan DH Send Step awal menggunakan localRatchetPriv dan pubKeyB64 (Pre-key Bob)
+		sharedSecret, err := corecrypto.DeriveSharedSecret(localRatchetPriv, peerPubKeyBytes)
+		if err != nil {
+			return "", err
+		}
+		res, err := corecrypto.HKDFExpand(sharedSecret, "p2p-core-dh-ratchet", 64)
+		if err != nil {
+			return "", err
+		}
+		initRootKey = res[:32]
+		initSendChainKey = res[32:]
+	}
 
 	senderRootKeyB64 := base64.StdEncoding.EncodeToString(initRootKey)
 	senderSendChainB64 := base64.StdEncoding.EncodeToString(initSendChainKey)
@@ -580,8 +599,11 @@ func prepareSecureEnvelopeOnce(ctx context.Context, h host.Host, priv crypto.Pri
 	// epochs remain available for messages that are still in flight.
 
 	// Sertakan localRatchetPub di dalam payload agar receiver bisa init RecvChainKey
-	ePubB64 := base64.StdEncoding.EncodeToString(ePub)
-	encryptedBytes, err := corecrypto.EncryptMessageRaw(aesKey, jsonPayload)
+	var payloadAD []byte
+	if version >= corecrypto.RatchetV2 {
+		payloadAD = []byte(corecrypto.X3DHV2AD)
+	}
+	encryptedBytes, err := corecrypto.EncryptMessageRawAD(aesKey, jsonPayload, payloadAD)
 	if err != nil {
 		return "", err
 	}
@@ -598,7 +620,7 @@ func prepareSecureEnvelopeOnce(ctx context.Context, h host.Host, priv crypto.Pri
 	// prepared handshake — the receiver never sees our handshake, so no epoch
 	// conflict can arise and archive ordering stays consistent.
 	storedNow, storedErr := corestore.LoadSessionState(targetID.String())
-	if storedErr == nil && storedNow.RootKey != "" {
+	if storedErr == nil && storedNow.RootKey != "" && !skipSessionReuse(forceNew, storedNow, targetID) {
 		existing, decErr := decodeStoredRatchet(storedNow)
 		if decErr == nil {
 			if len(existing.SendChainKey) == 0 {
@@ -618,8 +640,12 @@ func prepareSecureEnvelopeOnce(ctx context.Context, h host.Host, priv crypto.Pri
 		// epoch preference).
 	}
 
-	// Format: X3DH:keyID:ePub:senderRatchetPub:encryptedPayload
-	finalWireEnvelope := fmt.Sprintf("X3DH:%s:%s:%s:%s", keyID, ePubB64, senderRatchetPubB64Out, base64.StdEncoding.EncodeToString(encryptedBytes))
+	// Format: X3DH:keyID:ePub:senderRatchetPub:encryptedPayload (v2: X3DH2:)
+	prefix := "X3DH"
+	if version >= corecrypto.RatchetV2 {
+		prefix = x3dhV2Prefix[:len(x3dhV2Prefix)-1]
+	}
+	finalWireEnvelope := fmt.Sprintf("%s:%s:%s:%s:%s", prefix, keyID, ePubB64, senderRatchetPubB64Out, base64.StdEncoding.EncodeToString(encryptedBytes))
 	if len(finalWireEnvelope) > MaxMessageSize {
 		return "", fmt.Errorf("secure envelope exceeds maximum size")
 	}
@@ -627,6 +653,7 @@ func prepareSecureEnvelopeOnce(ctx context.Context, h host.Host, priv crypto.Pri
 		PeerID: targetID.String(), RemoteIdentityKey: pubKeyB64, RootKey: senderRootKeyB64, SendChainKey: senderSendChainB64,
 		RemoteRatchetPub: pubKeyB64, LocalRatchetPriv: senderRatchetPrivB64, LocalRatchetPub: senderRatchetPubB64Out,
 		EpochID: x3dhEpochID(h.ID(), targetID, keyID, ePubB64, senderRatchetPubB64Out), InitiatorID: h.ID().String(),
+		Version: version,
 	}); err != nil {
 		return "", err
 	}

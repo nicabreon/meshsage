@@ -20,7 +20,7 @@ func SaveSession(peerID, remoteIdentityKey, rootKey, sendChainKey, recvChainKey,
 	s := StoredSession{PeerID: peerID, RemoteIdentityKey: remoteIdentityKey, RootKey: rootKey, SendChainKey: sendChainKey, RecvChainKey: recvChainKey, RemoteRatchetPub: remoteRatchetPub, LocalRatchetPriv: localRatchetPriv, LocalRatchetPub: localRatchetPub, N: n, M: m, PN: pn, OutboundMsgsSinceRatchet: outboundMsgsSinceRatchet}
 	old, err := loadSessionState(DB(), peerID)
 	if err == nil {
-		s.EpochID, s.InitiatorID, s.HandshakeTime = old.EpochID, old.InitiatorID, old.HandshakeTime
+		s.EpochID, s.InitiatorID, s.HandshakeTime, s.Version = old.EpochID, old.InitiatorID, old.HandshakeTime, old.Version
 	} else if err != sql.ErrNoRows {
 		return err
 	}
@@ -57,9 +57,13 @@ func writeSession(executor sqlExecutor, table string, s StoredSession) error {
 		return err
 	}
 	query := `INSERT OR REPLACE INTO ` + table + `
-		(peer_id, epoch_id, initiator_id, handshake_time, remote_identity_key, root_key, send_chain_key, recv_chain_key, remote_ratchet_pubkey, local_ratchet_privkey, local_ratchet_pubkey, n, m, pn, outbound_msgs_since_ratchet, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`
-	_, err = executor.Exec(query, s.PeerID, s.EpochID, s.InitiatorID, s.HandshakeTime, s.RemoteIdentityKey, root, send, recv, s.RemoteRatchetPub, local, s.LocalRatchetPub, s.N, s.M, s.PN, s.OutboundMsgsSinceRatchet)
+		(peer_id, epoch_id, initiator_id, handshake_time, remote_identity_key, root_key, send_chain_key, recv_chain_key, remote_ratchet_pubkey, local_ratchet_privkey, local_ratchet_pubkey, n, m, pn, outbound_msgs_since_ratchet, ratchet_version, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`
+	version := s.Version
+	if version < 1 {
+		version = 1
+	}
+	_, err = executor.Exec(query, s.PeerID, s.EpochID, s.InitiatorID, s.HandshakeTime, s.RemoteIdentityKey, root, send, recv, s.RemoteRatchetPub, local, s.LocalRatchetPub, s.N, s.M, s.PN, s.OutboundMsgsSinceRatchet, version)
 	return err
 }
 
@@ -143,12 +147,12 @@ func loadSessionStateFrom(q sqlExecutor, peerID string) (StoredSession, error) {
 }
 
 func sessionSelect(table string) string {
-	return `SELECT peer_id, remote_identity_key, root_key, send_chain_key, recv_chain_key, remote_ratchet_pubkey, local_ratchet_privkey, local_ratchet_pubkey, n, m, pn, outbound_msgs_since_ratchet, epoch_id, initiator_id, handshake_time FROM ` + table
+	return `SELECT peer_id, remote_identity_key, root_key, send_chain_key, recv_chain_key, remote_ratchet_pubkey, local_ratchet_privkey, local_ratchet_pubkey, n, m, pn, outbound_msgs_since_ratchet, epoch_id, initiator_id, handshake_time, ratchet_version FROM ` + table
 }
 
 func scanSession(row *sql.Row) (s StoredSession, err error) {
 	var root, send, recv, local string
-	err = row.Scan(&s.PeerID, &s.RemoteIdentityKey, &root, &send, &recv, &s.RemoteRatchetPub, &local, &s.LocalRatchetPub, &s.N, &s.M, &s.PN, &s.OutboundMsgsSinceRatchet, &s.EpochID, &s.InitiatorID, &s.HandshakeTime)
+	err = row.Scan(&s.PeerID, &s.RemoteIdentityKey, &root, &send, &recv, &s.RemoteRatchetPub, &local, &s.LocalRatchetPub, &s.N, &s.M, &s.PN, &s.OutboundMsgsSinceRatchet, &s.EpochID, &s.InitiatorID, &s.HandshakeTime, &s.Version)
 	if err != nil {
 		return
 	}
@@ -186,7 +190,7 @@ func LoadSessionCandidates(peerID string) ([]StoredSession, error) {
 	for rows.Next() {
 		var s StoredSession
 		var root, send, recv, local string
-		if err := rows.Scan(&s.PeerID, &s.RemoteIdentityKey, &root, &send, &recv, &s.RemoteRatchetPub, &local, &s.LocalRatchetPub, &s.N, &s.M, &s.PN, &s.OutboundMsgsSinceRatchet, &s.EpochID, &s.InitiatorID, &s.HandshakeTime); err != nil {
+		if err := rows.Scan(&s.PeerID, &s.RemoteIdentityKey, &root, &send, &recv, &s.RemoteRatchetPub, &local, &s.LocalRatchetPub, &s.N, &s.M, &s.PN, &s.OutboundMsgsSinceRatchet, &s.EpochID, &s.InitiatorID, &s.HandshakeTime, &s.Version); err != nil {
 			return nil, err
 		}
 		if s.RootKey, err = DecryptColumn(root); err != nil {

@@ -10,8 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
-	"strconv"
 	"strings"
 
 	"github.com/libp2p/go-libp2p/core/host"
@@ -31,6 +29,12 @@ func x3dhEpochID(initiator, recipient peer.ID, keyID, ephemeral, ratchet string)
 }
 
 func preferIncomingEpoch(current, incoming corestore.StoredSession, localID peer.ID) (bool, error) {
+	// A newer protocol version always wins, so an upgrade handshake replaces
+	// a legacy session and a delayed legacy handshake cannot undo it. The
+	// losing epoch stays archived for messages still in flight.
+	if cv, iv := max(current.Version, 1), max(incoming.Version, 1); cv != iv {
+		return iv > cv, nil
+	}
 	if current.InitiatorID == "" {
 		// A pre-upgrade session has no initiation metadata. Retain its full
 		// ratchet in the archive when installing an authenticated new session.
@@ -69,6 +73,7 @@ func decodeStoredRatchet(stored corestore.StoredSession) (*corecrypto.SessionSta
 		RootKey: keys[0], SendChainKey: keys[1], RecvChainKey: keys[2],
 		RemoteRatchetPubkey: keys[3], LocalRatchetPrivkey: keys[4], LocalRatchetPubkey: keys[5],
 		N: stored.N, M: stored.M, PN: stored.PN, OutboundMessagesSinceRatchet: stored.OutboundMsgsSinceRatchet,
+		Version: uint8(stored.Version),
 	}, nil
 }
 
@@ -84,25 +89,11 @@ func processRatchetEnvelope(ctx context.Context, h host.Host, senderID peer.ID, 
 		return false
 	}
 	payload := string(raw)
-	parts := strings.SplitN(payload, "|", 4)
-	if len(parts) != 4 {
+	parsed, err := corecrypto.ParseRatchetPayload(payload)
+	if err != nil {
 		return false
 	}
-	pub, err := base64.StdEncoding.Strict().DecodeString(parts[0])
-	if err != nil || corecrypto.ValidateX25519PublicKey(pub) != nil {
-		return false
-	}
-	counter, err := strconv.ParseUint(parts[2], 10, 32)
-	if err != nil || counter == math.MaxUint32 || strconv.FormatUint(counter, 10) != parts[2] {
-		return false
-	}
-	pn, err := strconv.ParseUint(parts[1], 10, 32)
-	if err != nil || strconv.FormatUint(pn, 10) != parts[1] || len(parts[3]) > base64.StdEncoding.EncodedLen(corecrypto.MaxCiphertextSize) {
-		return false
-	}
-	if _, err := base64.StdEncoding.Strict().DecodeString(parts[3]); err != nil {
-		return false
-	}
+	pub, counter := parsed.RatchetPub, parsed.N
 
 	candidates, err := corestore.LoadSessionCandidates(senderID.String())
 	if err != nil {
@@ -115,12 +106,14 @@ func processRatchetEnvelope(ctx context.Context, h host.Host, senderID peer.ID, 
 		candidates = []corestore.StoredSession{{PeerID: senderID.String()}}
 	}
 	for _, stored := range candidates {
-		key, keyErr := corestore.PeekSkippedKeyForEpoch(senderID.String(), stored.EpochID, pub, uint32(counter))
+		key, keyErr := corestore.PeekSkippedKeyForEpoch(senderID.String(), stored.EpochID, pub, counter)
 		if keyErr != nil && !errors.Is(keyErr, sql.ErrNoRows) {
 			return false
 		}
 		if keyErr == nil {
-			plaintext, decryptErr := corecrypto.DecryptMessage(key, parts[3])
+			// v2 payloads authenticate the header, so the skipped key alone is
+			// not enough: the header must also be the one it was sent with.
+			plaintext, decryptErr := parsed.Decrypt(key)
 			if decryptErr == nil {
 				env, validateErr := validateDecryptedPayload(h, senderID, []byte(plaintext))
 				if validateErr != nil {
@@ -128,7 +121,7 @@ func processRatchetEnvelope(ctx context.Context, h host.Host, senderID peer.ID, 
 				}
 				if err := corestore.CommitReceivedEnvelope(corestore.ReceiveCommit{
 					EnvelopeHash: envHash, PeerID: senderID.String(), Plaintext: plaintext, SessionEpochID: stored.EpochID,
-					ConsumeSkipped: &corestore.ReceivedSkippedKey{RatchetPub: pub, Counter: uint32(counter), Key: key},
+					ConsumeSkipped: &corestore.ReceivedSkippedKey{RatchetPub: pub, Counter: counter, Key: key},
 				}); err != nil {
 					return false
 				}

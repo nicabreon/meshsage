@@ -340,6 +340,18 @@ func InitDatabase(dbPath string) error {
 			return fmt.Errorf("failed to migrate session metadata: %w", err)
 		}
 	}
+	for _, table := range []string{"sessions", "session_epochs"} {
+		if err := EnsureColumn(table, "ratchet_version", "INTEGER NOT NULL DEFAULT 1"); err != nil {
+			return fmt.Errorf("failed to migrate session ratchet version: %w", err)
+		}
+	}
+	if _, err := DB.Exec(`CREATE TABLE IF NOT EXISTS peer_capabilities (
+		peer_id TEXT PRIMARY KEY,
+		ratchet_version INTEGER NOT NULL DEFAULT 1,
+		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+	)`); err != nil {
+		return fmt.Errorf("failed to create peer_capabilities: %w", err)
+	}
 	if err := EnsureColumn("prekeys", "used_at", "DATETIME"); err != nil {
 		return err
 	}

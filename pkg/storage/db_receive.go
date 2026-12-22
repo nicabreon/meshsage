@@ -32,6 +32,8 @@ type StoredSession struct {
 	EpochID                  string
 	InitiatorID              string
 	HandshakeTime            int64
+	// Version is the Double Ratchet protocol version (1 legacy, 2 current).
+	Version int
 }
 
 type ReceivedSkippedKey struct {

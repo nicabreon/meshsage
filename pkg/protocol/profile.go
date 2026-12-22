@@ -707,9 +707,8 @@ func triggerAvatarDownload(peerID, avatarCID, avatarKey string, download func(co
 func SendProfileKeyShare(ctx context.Context, h host.Host, targetID peer.ID) error {
 	profile := snapshotLocalProfile()
 
-	if profile.avatarKey == "" && LocalNostrPub() == "" {
-		return nil // Nothing to share
-	}
+	// Always sent: besides the avatar key it carries the Nostr backup key
+	// and the supported ratchet version, which drives the v2 upgrade.
 
 	privKey := h.Peerstore().PrivKey(h.ID())
 	if privKey == nil {
@@ -733,6 +732,9 @@ type profileUpdatePayload struct {
 	// NostrPub lets contacts reach us over the emergency public backup.
 	// Older peers ignore the unknown field.
 	NostrPub string `json:"nostr_pub,omitempty"`
+	// RatchetVersion announces the highest Double Ratchet version we speak.
+	// Absent (older peers) means the legacy version 1.
+	RatchetVersion int `json:"dr,omitempty"`
 }
 
 type localProfileSnapshot struct {
@@ -754,10 +756,11 @@ func snapshotLocalProfile() localProfileSnapshot {
 
 func newProfileUpdateEnvelope(id string, timestamp int64, displayName, avatarCID, avatarKey string) (MessageEnvelope, error) {
 	payloadBytes, err := json.Marshal(profileUpdatePayload{
-		DisplayName: displayName,
-		AvatarCID:   avatarCID,
-		AvatarKey:   avatarKey,
-		NostrPub:    LocalNostrPub(),
+		DisplayName:    displayName,
+		AvatarCID:      avatarCID,
+		AvatarKey:      avatarKey,
+		NostrPub:       LocalNostrPub(),
+		RatchetVersion: LocalRatchetVersion,
 	})
 	if err != nil {
 		return MessageEnvelope{}, err

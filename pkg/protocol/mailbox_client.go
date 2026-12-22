@@ -747,8 +747,8 @@ func fetchMailboxPage(ctx context.Context, h host.Host, relayID peer.ID, privKey
 		var ei, ej SignedMailboxEnvelope
 		_ = json.Unmarshal([]byte(fetched[i].payload), &ei)
 		_ = json.Unmarshal([]byte(fetched[j].payload), &ej)
-		isX3DHi := strings.HasPrefix(ei.Payload, "X3DH:")
-		isX3DHj := strings.HasPrefix(ej.Payload, "X3DH:")
+		isX3DHi := isX3DHEnvelope(ei.Payload)
+		isX3DHj := isX3DHEnvelope(ej.Payload)
 		if isX3DHi && !isX3DHj {
 			return true
 		}
