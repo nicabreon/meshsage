@@ -3,10 +3,11 @@ package protocol
 import (
 	"bufio"
 	"context"
-	"crypto/sha256"
+	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -98,6 +99,26 @@ func enqueuePendingDirectWithMsgID(peerID, msgID, envelope string) bool {
 	filtered = append(filtered, pendingDirectEntry{envelope: envelope, enqueuedAt: now})
 	pendingDirectQueue[peerID] = filtered
 	return false
+}
+
+func init() {
+	corestore.OutboxDroppedHook = notifyOutboxDropped
+}
+
+// notifyOutboxDropped marks messages whose queued copy expired or was pushed
+// out by the outbox cap as failed, so the chat shows them as not sent (with
+// the retry action) instead of "queued" forever.
+func notifyOutboxDropped(msgIDs []string) {
+	changed, err := corestore.MarkQueuedMessagesFailed(msgIDs)
+	if err != nil {
+		logger.Warn().Err(err).Msg("Outbox: failed to mark dropped messages as failed")
+	}
+	for _, id := range changed {
+		logger.Info().Str("msgID", id).Msg("Outbox: queued message expired undelivered; marked failed")
+		if StatusCallback != nil {
+			StatusCallback(StatusEvent{RefID: id, Status: StatusFailed})
+		}
+	}
 }
 
 func notifyOutboxDelivered(peerID, msgID string) {
@@ -307,10 +328,25 @@ func init() {
 	}()
 }
 
+// newMessageID returns a random 128-bit hex ID. The old 32-bit ID derived
+// from text+time could collide, and receivers drop a colliding message as a
+// duplicate without any error. Receivers accept IDs up to maxMessageIDLen,
+// so older clients interoperate.
+func newMessageID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("message ID: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
 func SendMessage(ctx context.Context, h host.Host, priv crypto.PrivKey, target peer.ID, msg string) (string, error) {
 	msg = strings.TrimSuffix(msg, "\n")
 	virtualTime := GetVirtualTime()
-	msgID := fmt.Sprintf("%x", sha256.Sum256([]byte(msg+virtualTime.String())))[:8]
+	msgID, err := newMessageID()
+	if err != nil {
+		return "", err
+	}
 	dataToSign := []byte(msg + msgID)
 	if priv == nil {
 		return "", fmt.Errorf("local identity key unavailable")

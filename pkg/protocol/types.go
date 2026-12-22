@@ -76,6 +76,7 @@ const (
 	MsgTypeProfileUpdate   = "profile_update"
 
 	StatusQueued    = "queued"
+	StatusFailed    = "failed"
 	StatusSent      = "sent"
 	StatusDelivered = "delivered"
 	StatusRead      = "read"

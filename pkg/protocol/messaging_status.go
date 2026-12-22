@@ -12,7 +12,9 @@ import (
 )
 
 func SendStatusUpdate(ctx context.Context, h host.Host, targetID peer.ID, refID string, status string) error {
-	msgID := fmt.Sprintf("st-%x", sha256.Sum256([]byte(refID+status)))[:8]
+	// Deterministic so a repeated receipt dedups, but long enough that
+	// receipts for different messages never collide (was 20 bits).
+	msgID := fmt.Sprintf("st-%x", sha256.Sum256([]byte(refID+status)))[:35]
 
 	// DIGITAL SIGNATURE: Tanda tangani (Content + ID) agar konsisten
 	privKey := h.Peerstore().PrivKey(h.ID())

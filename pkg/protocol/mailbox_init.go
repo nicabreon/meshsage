@@ -54,6 +54,10 @@ func SetupMailbox(h host.Host, isClientOnly bool) {
 			if err := corestore.CleanupExpiredMessages(); err != nil {
 				logger.Warn().Err(err).Msg("Mailbox retention: failed to clean expired messages")
 			}
+			// Queued messages past their TTL become "failed" in the chat.
+			if _, err := corestore.PruneExpiredOutbox(); err != nil {
+				logger.Warn().Err(err).Msg("Outbox: failed to prune expired entries")
+			}
 			if err := corestore.CleanupProcessedTables(7); err != nil {
 				logger.Warn().Err(err).Msg("Mailbox retention: failed to clean processed tables")
 			}

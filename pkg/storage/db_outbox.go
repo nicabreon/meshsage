@@ -2,7 +2,9 @@ package storage
 
 import (
 	"crypto/sha256"
+	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -15,6 +17,84 @@ const (
 	// MaxOutboxTotal bounds total queued envelopes across all peers.
 	MaxOutboxTotal = 500
 )
+
+// OutboxDroppedHook, if set, receives the message IDs whose last queued copy
+// was removed without being delivered (expired, or pushed out by a cap).
+// It runs after the change is committed.
+var OutboxDroppedHook func(msgIDs []string)
+
+type outboxQuerier interface {
+	Exec(query string, args ...any) (sql.Result, error)
+	Query(query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+// dropOutboxRows deletes the rows matching where and returns the message IDs
+// that no longer have any queued copy.
+func dropOutboxRows(q outboxQuerier, where string, args ...any) ([]string, error) {
+	rows, err := q.Query(`SELECT DISTINCT msg_id FROM pending_outbox WHERE msg_id != '' AND (`+where+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if _, err := q.Exec(`DELETE FROM pending_outbox WHERE `+where, args...); err != nil {
+		return nil, err
+	}
+	gone := ids[:0]
+	for _, id := range ids {
+		var one int
+		if err := q.QueryRow(`SELECT 1 FROM pending_outbox WHERE msg_id = ? LIMIT 1`, id).Scan(&one); err == sql.ErrNoRows {
+			gone = append(gone, id)
+		} else if err != nil {
+			return nil, err
+		}
+	}
+	return gone, nil
+}
+
+const outboxExpiredWhere = `expires_at <= CURRENT_TIMESTAMP`
+
+func reportOutboxDropped(ids []string) {
+	if len(ids) > 0 && OutboxDroppedHook != nil {
+		OutboxDroppedHook(ids)
+	}
+}
+
+// MarkQueuedMessagesFailed sets status 'failed' on the given messages that
+// are still 'queued' or 'sending' and returns the IDs it changed. Messages
+// already sent, delivered or read are left alone.
+func MarkQueuedMessagesFailed(msgIDs []string) ([]string, error) {
+	db := DB()
+	if db == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	var changed []string
+	for _, id := range msgIDs {
+		if strings.TrimSpace(id) == "" {
+			continue
+		}
+		res, err := db.Exec(`UPDATE messages SET status = 'failed' WHERE msg_id = ? AND status IN ('queued', 'sending')`, id)
+		if err != nil {
+			return changed, err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			changed = append(changed, id)
+		}
+	}
+	return changed, nil
+}
 
 // PendingOutboxEntry represents an undelivered encrypted wire envelope queued
 // locally in SQLite for store-and-forward retry.
@@ -62,7 +142,8 @@ func SaveOutboxEntryWithMsgID(peerID, msgID, envelope string, ttl time.Duration)
 	defer tx.Rollback()
 
 	// Prune expired rows first.
-	if _, err := tx.Exec(`DELETE FROM pending_outbox WHERE expires_at <= CURRENT_TIMESTAMP`); err != nil {
+	dropped, err := dropOutboxRows(tx, outboxExpiredWhere)
+	if err != nil {
 		return err
 	}
 
@@ -76,20 +157,28 @@ func SaveOutboxEntryWithMsgID(peerID, msgID, envelope string, ttl time.Duration)
 	}
 
 	// Enforce per-peer cap (drop oldest beyond MaxOutboxPerPeer).
-	if _, err := tx.Exec(`DELETE FROM pending_outbox WHERE peer_id = ? AND id NOT IN (
+	capped, err := dropOutboxRows(tx, `peer_id = ? AND id NOT IN (
 		SELECT id FROM pending_outbox WHERE peer_id = ? ORDER BY id DESC LIMIT ?
-	)`, peerID, peerID, MaxOutboxPerPeer); err != nil {
+	)`, peerID, peerID, MaxOutboxPerPeer)
+	if err != nil {
 		return err
 	}
+	dropped = append(dropped, capped...)
 
 	// Enforce global cap (drop oldest beyond MaxOutboxTotal).
-	if _, err := tx.Exec(`DELETE FROM pending_outbox WHERE id NOT IN (
+	capped, err = dropOutboxRows(tx, `id NOT IN (
 		SELECT id FROM pending_outbox ORDER BY id DESC LIMIT ?
-	)`, MaxOutboxTotal); err != nil {
+	)`, MaxOutboxTotal)
+	if err != nil {
 		return err
 	}
+	dropped = append(dropped, capped...)
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	reportOutboxDropped(dropped)
+	return nil
 }
 
 // LoadOutboxEntries returns non-expired pending outbox entries for peerID in
@@ -99,7 +188,9 @@ func LoadOutboxEntries(peerID string) ([]PendingOutboxEntry, error) {
 	if db == nil {
 		return nil, fmt.Errorf("database not initialized")
 	}
-	_, _ = db.Exec(`DELETE FROM pending_outbox WHERE expires_at <= CURRENT_TIMESTAMP`)
+	if _, err := PruneExpiredOutbox(); err != nil {
+		return nil, err
+	}
 
 	var (
 		query string
@@ -164,9 +255,25 @@ func PruneExpiredOutbox() (int64, error) {
 	if db == nil {
 		return 0, fmt.Errorf("database not initialized")
 	}
-	res, err := db.Exec(`DELETE FROM pending_outbox WHERE expires_at <= CURRENT_TIMESTAMP`)
+	tx, err := db.Begin()
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	defer tx.Rollback()
+	var before, after int64
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM pending_outbox`).Scan(&before); err != nil {
+		return 0, err
+	}
+	dropped, err := dropOutboxRows(tx, outboxExpiredWhere)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM pending_outbox`).Scan(&after); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	reportOutboxDropped(dropped)
+	return before - after, nil
 }
