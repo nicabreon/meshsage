@@ -792,6 +792,10 @@ func handleIncomingPayload(ctx context.Context, h host.Host, senderID peer.ID, e
 			}
 		}
 
+		// Chats are ordered by the sender's timestamp; one from the future
+		// (wrong clock or forged) would pin the message below newer ones.
+		env.Timestamp = clampSenderTimestamp(env.Timestamp, time.Now())
+
 		// Persist to SQLite only for actual user-visible chat messages
 		if isCallSignal(env.Content) {
 			content, keep := expireStaleCallSignal(env.Content, env.Timestamp)
@@ -879,6 +883,19 @@ func handleIncomingPayload(ctx context.Context, h host.Host, senderID peer.ID, e
 		logger.Warn().Str("type", env.Type).Str("msgID", env.ID).Msg("handleIncomingPayload: received message with unknown or unhandled type")
 		return true
 	}
+}
+
+// maxSenderClockSkew is how far ahead of our clock a sender's timestamp may
+// be before it is replaced by the receive time.
+const maxSenderClockSkew = 5 * time.Minute
+
+// clampSenderTimestamp keeps the sender's timestamp (so mailbox messages
+// sort by when they were sent) unless it is missing or in the future.
+func clampSenderTimestamp(ts int64, now time.Time) int64 {
+	if ts <= 0 || ts > now.Add(maxSenderClockSkew).UnixNano() {
+		return now.UnixNano()
+	}
+	return ts
 }
 
 // maxMessageIDLen bounds sender-chosen message IDs. Real IDs are short hex.

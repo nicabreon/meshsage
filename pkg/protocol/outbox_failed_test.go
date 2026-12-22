@@ -46,3 +46,14 @@ func TestExpiredQueuedMessageIsReportedFailed(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, events, 1)
 }
+
+func TestClampSenderTimestamp(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	hourAgo := now.Add(-time.Hour).UnixNano()
+	require.Equal(t, hourAgo, clampSenderTimestamp(hourAgo, now), "past send time is kept for ordering")
+	slightlyAhead := now.Add(time.Minute).UnixNano()
+	require.Equal(t, slightlyAhead, clampSenderTimestamp(slightlyAhead, now), "small clock skew is tolerated")
+	require.Equal(t, now.UnixNano(), clampSenderTimestamp(now.Add(48*time.Hour).UnixNano(), now))
+	require.Equal(t, now.UnixNano(), clampSenderTimestamp(0, now))
+	require.Equal(t, now.UnixNano(), clampSenderTimestamp(-5, now))
+}
